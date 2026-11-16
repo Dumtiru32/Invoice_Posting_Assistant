@@ -704,7 +704,7 @@ async function convertAndProcessBase64(base64String) {
         const normalized = normalizeSpaces(text);
 
         const match = normalized.match(
-            /References\s+Customer\s*:?\s*([\s\S]*?)\s+VAT\s+ID\s+Number\s*:/i
+            /\s+Customer\s*:?\s*([\s\S]*?)\s+VAT\s+ID\s+Number\s*:/i
         );
 
         if (!match || !match[1]) {
@@ -847,7 +847,7 @@ async function convertAndProcessBase64(base64String) {
                 expectedCompanyName: company.CompanyOfficialName,
                 message:
                     'Recipient VAT is correct, but no customer name was found ' +
-                    'between "References Customer" and "VAT ID Number:".'
+                    'between "Customer" and "VAT ID Number:".'
             };
         }
 
