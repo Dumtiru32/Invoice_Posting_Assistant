@@ -639,16 +639,101 @@ async function convertAndProcessBase64(base64String) {
       return asKey;
     }
 
+    // Reconstruct text from positioned PDF.js items. Some invoices encode
+    // every glyph as a separate item; blindly joining items with a space turns
+    // "Supplier" into "S u p p l i e r".
+    function reconstructPdfPageText(items) {
+      const entries = (items || [])
+        .filter(item => item && typeof item.str === "string" && item.str.length)
+        .map((item, sourceIndex) => {
+          const transform = Array.isArray(item.transform) ? item.transform : [];
+          return {
+            item,
+            sourceIndex,
+            x: Number(transform[4]) || 0,
+            y: Number(transform[5]) || 0,
+            width: Math.max(Number(item.width) || 0, 0),
+            fontHeight: Math.max(Math.abs(Number(transform[3]) || 0), Math.abs(Number(item.height) || 0), 1)
+          };
+        });
+
+      if (!entries.length) return "";
+      entries.sort((a, b) => (b.y - a.y) || (a.x - b.x) || (a.sourceIndex - b.sourceIndex));
+
+      const lines = [];
+      for (const entry of entries) {
+        const tolerance = Math.max(1.5, entry.fontHeight * 0.35);
+        let line = lines.find(candidate =>
+          Math.abs(candidate.y - entry.y) <= Math.max(candidate.tolerance, tolerance)
+        );
+        if (!line) {
+          line = { y: entry.y, tolerance, items: [] };
+          lines.push(line);
+        }
+        line.items.push(entry);
+        line.y = line.items.reduce((sum, current) => sum + current.y, 0) / line.items.length;
+        line.tolerance = Math.max(line.tolerance, tolerance);
+      }
+
+      lines.sort((a, b) => b.y - a.y);
+      return lines.map(line => {
+        line.items.sort((a, b) => (a.x - b.x) || (a.sourceIndex - b.sourceIndex));
+        let output = "";
+        let previous = null;
+
+        for (const current of line.items) {
+          const value = current.item.str.replace(/\u00A0/g, " ");
+          if (!value) continue;
+
+          if (previous) {
+            const previousText = previous.item.str || "";
+            const gap = current.x - (previous.x + previous.width);
+            const previousCharWidth = previous.width > 0
+              ? previous.width / Math.max(Array.from(previousText).length, 1)
+              : previous.fontHeight * 0.5;
+            const currentCharWidth = current.width > 0
+              ? current.width / Math.max(Array.from(value).length, 1)
+              : current.fontHeight * 0.5;
+            const averageCharWidth = Math.max(1, (previousCharWidth + currentCharWidth) / 2);
+            const alreadySeparated = /\s$/.test(output) || /^\s/.test(value);
+            const punctuation = /^[,.;:%!?\)\]}]/.test(value);
+
+            if (!alreadySeparated && !punctuation && gap > averageCharWidth * 0.45) {
+              output += " ";
+            }
+          }
+
+          output += value;
+          previous = current;
+        }
+        return output.replace(/[ \t]+/g, " ").trim();
+      }).filter(Boolean).join("\n");
+    }
+
     async function extractTextFromPDF(file) {
       const buf = await file.arrayBuffer();
       const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-      let text = "";
+      const pages = [];
+
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
-        const content = await page.getTextContent();
-        text += content.items.map(it => it.str || "").join(" ") + "\n";
+        const content = await page.getTextContent({
+          normalizeWhitespace: false,
+          disableCombineTextItems: false
+        });
+        const pageText = reconstructPdfPageText(content.items);
+        if (pageText) pages.push(pageText);
       }
-      return text.replace(/\s+/g, " ").trim();
+
+      // Keep line/page boundaries. Existing downstream label patterns use \s,
+      // so they continue to match without flattening the entire document.
+      return pages
+        .join("\n\f\n")
+        .replace(/\r\n?/g, "\n")
+        .replace(/[ \t]+/g, " ")
+        .replace(/ *\n */g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
     }
 
     /**
@@ -1878,6 +1963,15 @@ function detectDocumentType(text) {
               return value || null;
           }
 
+          function normalizeExtractedPdfText(text) {
+            return String(text || "")
+              // Peppol/document labels that may be visually split across PDF rows
+              .replace(/\b(INVOICE|CREDIT MEMO|Proforma invoice)\s*\n\s*(Number\s*:)/gi, "$1 $2")
+              .replace(/\b(Issue)\s*\n\s*(Date\s*:)/gi, "$1 $2")
+              .replace(/\b(Due)\s*\n\s*(Date\s*:)/gi, "$1 $2")
+              .replace(/\b(Document Currency)\s*\n\s*(Code\s*:)/gi, "$1 $2");
+          }
+
           /**
            * Optional extraction from existing description text.
            * Keeps original Description unchanged, only adds TripDate as a separate property.
@@ -2117,6 +2211,7 @@ function detectDocumentType(text) {
     let PoData = [];
     let Pres = [];
     let APAnalysis = [];
+    let SupplierHistory = [];   // cons_GroupSupplierSegments_qry.json (loaded once at startup)
 
     (async () => {
       const data = await loadJSONData();
@@ -2128,6 +2223,7 @@ function detectDocumentType(text) {
       PoData = data.PoData;
       Pres = data.Pres;
       APAnalysis = data.APAnalysis;
+      SupplierHistory = data.SupplierHistory || [];
     })();
 
     // ------------------------------------------------------------
@@ -3150,8 +3246,42 @@ travelBlocks.forEach(block => {
         
         // Table goes into #manualSugest
         const manualDiv = document.getElementById("manualSugest");
+
+        // Posting recommendation (decision support only) — rendered above the Manual table.
+        // Isolated in its own try/catch so it can never block the existing Manual output.
+        let postingRecHtml = "";
+        try {
+          if (window.PostingRecommender && window.POSTING_RECOMMENDER_CONFIG?.enabled) {
+            const recPoRows = (poNumbers && poNumbers.length)
+              ? PoData.filter(r => poNumbers.some(po => String(r["PO Number"]) === String(po)))
+              : [];
+            const recResult = window.PostingRecommender.recommendPostingSegments({
+                company,
+                supplier,
+                poRows: recPoRows,
+                history: SupplierHistory,
+                manualArray,
+                // NPO engines (Transport_NPO / Travel_NPO)
+                invoiceText: text,
+                pres: Pres,
+                approvers: Approver,
+                detectedClients: [
+                  ...(Array.isArray(detectedClientNames) ? detectedClientNames : []),
+                  ...(Array.isArray(detectedClientNumbers) ? detectedClientNumbers : [])
+                ],
+                presMatcher: (typeof findPresEmployees === "function") ? findPresEmployees : null
+              });
+
+            window.__lastPostingRecommendation = recResult;
+            postingRecHtml = window.PostingRecommender.renderPostingRecommendation(recResult);
+          }
+        } catch (recErr) {
+          console.error("Posting recommendation failed:", recErr);
+          postingRecHtml = `<p><span class="app-warning">⚠️ Posting recommendation unavailable: ${recErr.message}</span></p>`;
+        }
+
           try {
-            manualDiv.innerHTML = seg || `<p><span class="app-warning">⚠️ Manual table returned no content.</span></p>`;
+            manualDiv.innerHTML = postingRecHtml + (seg || `<p><span class="app-warning">⚠️ Manual table returned no content.</span></p>`);
 
             // Same Excel-style filter/sort and column resizing as History.
             const manualTable = document.getElementById("segmentsLabelTable");
@@ -3348,9 +3478,12 @@ travelBlocks.forEach(block => {
 
     async function loadAndDisplaySupplierSegments(supplier) {
       try {
-        const response = await fetch("json/cons_GroupSupplierSegments_qry.json");
-        if (!response.ok) throw new Error(`Failed to load JSON: ${response.status}`);
-        const data = await response.json();
+        // Reuse the table loaded at startup; fetch only if it is not available yet.
+        let data = SupplierHistory;
+        if (!Array.isArray(data) || !data.length) {
+          data = await fetchJsonAnyEncoding("json/cons_GroupSupplierSegments_qry.json");
+          SupplierHistory = data;
+        }
 
         const supplierName = supplier?.["Supplier Name"]?.trim().toLowerCase();
         const matchingLines = data.filter(
@@ -4300,6 +4433,20 @@ travelBlocks.forEach(block => {
     );
   }
 
+  // Reads a JSON file saved either as UTF-8 or as Windows-1252 (Access export).
+  async function fetchJsonAnyEncoding(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Failed to load ${url}: ${response.status}`);
+    const buffer = await response.arrayBuffer();
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    } catch (_) {
+      text = new TextDecoder("windows-1252").decode(buffer);
+    }
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
+  }
+
   // Load and Display Approver, Company, Manual, Supplier and Exception Lines from json tables
   async function loadJSONData() {
   try {
@@ -4343,12 +4490,20 @@ travelBlocks.forEach(block => {
       apAnalysis.json()
     ]);
 
+    // Supplier History is loaded separately so a problem with it never blocks the other tables.
+    let SupplierHistory = [];
+    try {
+      SupplierHistory = await fetchJsonAnyEncoding("json/cons_GroupSupplierSegments_qry.json");
+    } catch (histErr) {
+      console.error("❌ Error loading cons_GroupSupplierSegments_qry.json:", histErr);
+    }
+
     console.log("✅ All JSON tables loaded successfully");
-    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis };
+    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory };
 
   } catch (err) {
     console.error("❌ Error loading JSON data:", err);
-    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [] };
+    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [] };
   }
 }
   
@@ -4375,6 +4530,21 @@ travelBlocks.forEach(block => {
       if (status) status.textContent = message;
       if (workspaceState) workspaceState.textContent = message;
     };
+
+    // Reflects the Posting recommendation on/off state in the Tools menu.
+    const updatePostingRecommenderMenu = () => {
+      const item = document.getElementById("menuPostingRecommender");
+      if (!item) return;
+      if (!window.PostingRecommender) {
+        item.disabled = true;
+        item.textContent = "Posting recommendation (not loaded)";
+        return;
+      }
+      const on = !!window.POSTING_RECOMMENDER_CONFIG.enabled;
+      item.setAttribute("aria-checked", String(on));
+      item.textContent = (on ? "✔ " : "✖ ") + "Posting recommendation";
+    };
+    updatePostingRecommenderMenu();
 
     const closeMenus = () => {
       document.querySelectorAll(".menu-item.open").forEach((item) => {
@@ -4419,6 +4589,14 @@ travelBlocks.forEach(block => {
         }
         if (command === "toggle-sidebar") shell?.classList.toggle("sidebar-collapsed");
         if (command === "toggle-compact") document.body.classList.toggle("compact-mode");
+        if (command === "toggle-posting-recommender" && window.PostingRecommender) {
+          const nowEnabled = window.PostingRecommender.setEnabled(!window.POSTING_RECOMMENDER_CONFIG.enabled);
+          updatePostingRecommenderMenu();
+          if (!nowEnabled) document.querySelectorAll("#manualSugest .posting-rec-card").forEach(el => el.remove());
+          setDesktopStatus(nowEnabled
+            ? "Posting recommendation enabled (applies from the next processed invoice)"
+            : "Posting recommendation disabled");
+        }
         if (command === "show-help") {
           alert("Select a PDF, choose Process Invoice, and review the validation panels. Tools contains Base64, OCR, and AI actions.");
         }
