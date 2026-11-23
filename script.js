@@ -639,11 +639,81 @@ async function convertAndProcessBase64(base64String) {
       return asKey;
     }
 
+    // ------------------------------------------------------------
+    // OVERPRINTED-GLYPH FIX (Peppol visual PDFs: BOMA, Jungheinrich, ...)
+    // These PDFs draw the header values twice at the same position.
+    // Sorting per-glyph items by x interleaves both copies:
+    //   "17/11/2026" -> "1177//1111//22002266", "71543854" -> "7711554433885544".
+    // removeOverprintedDuplicates() drops a text item when every character is
+    // already present at the same x/y position (works even when the copies are
+    // chunked differently, e.g. "EU"+"R" vs "E"+"U"+"R"). Real repeated digits
+    // such as "11" or "00" are kept because they are one glyph width apart.
+    // ------------------------------------------------------------
+    function removeOverprintedDuplicates(entries) {
+      const BUCKET = 2;
+      const buckets = new Map();
+      const kept = [];
+      const charWidthOf = entry => entry.width > 0
+        ? entry.width / Math.max(Array.from(entry.item.str).length, 1)
+        : entry.fontHeight * 0.5;
+      const nearbyKept = entry => {
+        const b = Math.round(entry.y / BUCKET);
+        return [b - 1, b, b + 1].flatMap(key => buckets.get(key) || []);
+      };
+      const isCharCovered = (char, x, entry, candidates) => candidates.some(previous => {
+        if (Math.abs(previous.y - entry.y) > Math.max(1, entry.fontHeight * 0.3)) return false;
+        const previousChars = Array.from(previous.item.str);
+        const previousCharWidth = charWidthOf(previous);
+        const index = Math.round((x - previous.x) / previousCharWidth);
+        if (index < 0 || index >= previousChars.length) return false;
+        const tolerance = Math.max(0.6, Math.min(previousCharWidth * 0.5, entry.fontHeight * 0.2));
+        return previousChars[index] === char &&
+          Math.abs(previous.x + index * previousCharWidth - x) <= tolerance;
+      });
+      for (const entry of entries) {
+        const text = entry.item.str;
+        const chars = Array.from(text);
+        if (!text.trim()) { kept.push(entry); continue; }
+        const charWidth = charWidthOf(entry);
+        const candidates = nearbyKept(entry);
+        const duplicate = candidates.length > 0 && chars.every((char, i) =>
+          /\s/.test(char) || isCharCovered(char, entry.x + i * charWidth, entry, candidates)
+        );
+        if (duplicate) continue;
+        const key = Math.round(entry.y / BUCKET);
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(entry);
+        kept.push(entry);
+      }
+      return kept;
+    }
+
+    // Safety net (text level): if a token is still made of doubled characters
+    // ("1177//1111//22002266"), collapse it ONLY when the collapsed value is a
+    // valid date or appears elsewhere in the document as a normal token.
+    // Tokens shorter than 8 characters are never touched ("1100" stays intact).
+    function repairDoubledGlyphTokens(text) {
+      const source = String(text || "");
+      const DATE_RE = /^(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{2}-\d{2})$/;
+      const escapeRe = v => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return source.replace(/[A-Za-z0-9./\-]{8,}/g, token => {
+        if (token.length % 2 !== 0 || !/\d/.test(token)) return token;
+        let collapsed = "";
+        for (let i = 0; i < token.length; i += 2) {
+          if (token[i] !== token[i + 1]) return token;
+          collapsed += token[i];
+        }
+        if (DATE_RE.test(collapsed)) return collapsed;
+        const elsewhere = new RegExp(`(^|[^A-Za-z0-9])${escapeRe(collapsed)}(?![A-Za-z0-9])`);
+        return elsewhere.test(source) ? collapsed : token;
+      });
+    }
+
     // Reconstruct text from positioned PDF.js items. Some invoices encode
     // every glyph as a separate item; blindly joining items with a space turns
     // "Supplier" into "S u p p l i e r".
     function reconstructPdfPageText(items) {
-      const entries = (items || [])
+      const rawEntries = (items || [])
         .filter(item => item && typeof item.str === "string" && item.str.length)
         .map((item, sourceIndex) => {
           const transform = Array.isArray(item.transform) ? item.transform : [];
@@ -657,6 +727,8 @@ async function convertAndProcessBase64(base64String) {
           };
         });
 
+      // Drop overprinted duplicate glyphs before line reconstruction.
+      const entries = removeOverprintedDuplicates(rawEntries);
       if (!entries.length) return "";
       entries.sort((a, b) => (b.y - a.y) || (a.x - b.x) || (a.sourceIndex - b.sourceIndex));
 
@@ -733,6 +805,7 @@ async function convertAndProcessBase64(base64String) {
         .replace(/[ \t]+/g, " ")
         .replace(/ *\n */g, "\n")
         .replace(/\n{3,}/g, "\n\n")
+        .replace(/^[\s\S]*$/, all => repairDoubledGlyphTokens(all))
         .trim();
     }
 
@@ -1424,7 +1497,10 @@ function detectDocumentType(text) {
              : docTypes === "Proforma" ? "Proforma invoice Number: " 
              : "Default Number: ";
     const label = "Document Currency Code:";
-    const patternRight1 = new RegExp(`${label1}\\s*[:\\-]?\\s*([A-Za-z0-9\\-/]+)`, "i");
+    // "INVOICE" and "Number:" are printed on separate rows, so the extracted
+    // text has a line break between them: allow any whitespace there.
+    const label1Source = label1.trim().split(/\s+/).join("\\s+");
+    const patternRight1 = new RegExp(`${label1Source}\\s*[:\\-]?\\s*([A-Za-z0-9\\-/]+)`, "i");
     const patternRight = new RegExp(`${label}\\s*[:\\-]?\\s*([A-Za-z0-9\\-/]+)`, "i");
     const patternBelow = new RegExp(`${label}[^\\n\\r]{0,30}[\\n\\r\\s]+([A-Za-z0-9\\-/]+)`, "i");
 
