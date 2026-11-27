@@ -225,3 +225,35 @@ Client detection was tested on text patterns taken from the 13 invoices (C/O, sh
 `recommendPostingSegments({company, supplier, poRows, history, manualArray, invoiceText, pres, approvers, detectedClients, presMatcher})` → result (`mode`: PO / Transport_NPO / Travel_NPO)
 `renderPostingRecommendation(result)` → HTML · `setEnabled(on)` · `backtest(history, companyId)`
 Helpers: `detectTransportClients`, `parseTravelLines`, `findPresEmployee`, `presClientShares`, `parseVatSummary`, `approverSeg6`, `validateAgainstSOP`, `getPassOnCustomerRule`, `repairMojibake`, and the PO helpers.
+
+---
+
+## Update v3 — confirmed rules (24/11/2026)
+
+All rules run before ranking; candidates that break a hard rule are listed under "rejected by accounting rules".
+
+| Rule | Condition | Effect |
+|---|---|---|
+| Packing customer rule (`packingCustomerRule`) | GL 6100000 | Seg4 601101 for DELONGHI / KITCHENA, 609007 otherwise |
+| Pass On Customer rule (`passOnCustomerRule`) | Consumables_PO + Pass On Customer | Packing (PO GL 6100000, PO Seg4 609007/601101 or History mostly 6100000) → 6100000 + 609007/601101; small materials → 6121130 or 6151010 + 607598. Not for catering GL 6151160 |
+| Overhead client rule (`overheadClientRule`) | PO Seg6 SALES / SOLUTION / BUOVH / SYSTEMS / COMPANY | Seg5 19003 / 19009 / 19012 / 19010; COMPANY keeps the PO Seg5 (e.g. 19002 team events) |
+| Inspection (keuring) rule | Description contains KEURING / INSPECTIE and PO Seg4 603106/603602 | GL 6160090 |
+| High-worker rental rule | HUUR + HOOG(TE)WERKER / SCHAARLIFT | 6110100.602209.12001 |
+| Building cost rule (`buildingCostRule`) | PO Seg2 141, PO Seg4 603106 or 603602, no project, client not overhead/COMPANY/POOL | Seg4 from PO; 603106 → Seg5 11001, 603602 → Seg5 12001 |
+| Equipment rules (`equipmentRules`) | Maintenance_PO | Maintenance & Repair 603201, Full Service 603203, Damage Repair 603603 (see above) |
+
+### November 2026 test (v3, 598 cases, PO distribution included, History without the tested posting)
+
+| Level | Cases | Engine correct | PO correct |
+|---|---|---|---|
+| High | 293 | **90 %** | 57 % |
+| Medium | 91 | 58 % | 53 % |
+| Low | 86 | 63 % | 66 % |
+| Rule-based | 11 | 73 % | 0 % |
+| Insufficient evidence | 109 | 61 % | 55 % |
+| **Total** | 598 | **75 %** | **55 %** |
+
+PO wrong → engine right: 147 · PO right → engine wrong: 31 · With History as delivered: 86 %.
+Details: `Nov2026_PO_posting_check_v3.xlsx`.
+
+Known inconsistency in the data: identical sprinkler / rack inspections (ANPI, STOW) were posted both on 6160090 and on 6121020 in November.

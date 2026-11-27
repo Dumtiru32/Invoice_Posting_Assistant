@@ -2288,6 +2288,7 @@ function detectDocumentType(text) {
     let Pres = [];
     let APAnalysis = [];
     let SupplierHistory = [];   // cons_GroupSupplierSegments_qry.json (loaded once at startup)
+    let SupplierTaxRates = null; // VATSupplierTaxRates_tb.json (null = not loaded / failed to load)
 
     (async () => {
       const data = await loadJSONData();
@@ -2300,7 +2301,68 @@ function detectDocumentType(text) {
       Pres = data.Pres;
       APAnalysis = data.APAnalysis;
       SupplierHistory = data.SupplierHistory || [];
+      SupplierTaxRates = Array.isArray(data.SupplierTaxRates) ? data.SupplierTaxRates : null;
     })();
+
+    // ------------------------------------------------------------
+    // Used VAT code(s) — reference lookup in VATSupplierTaxRates_tb.json
+    // Displays the "Used VAT code" field (previously "Tax Rate").
+    // Link: Supplier.json "Supplier Name" (supplier already detected by VAT in STEP 1)
+    //       ↔ VATSupplierTaxRates_tb.json "Supplier/Customer".
+    // Same key normalization as loadAndDisplaySupplierSegments(): trim + lowercase.
+    // No fuzzy matching. Values are shown exactly as stored; null/blank is never
+    // converted to 0%. This is reference data only — it is NOT the invoice's
+    // detected VAT rate.
+    // ------------------------------------------------------------
+    function getSupplierTaxRates(supplier, taxRateTable) {
+      if (!Array.isArray(taxRateTable)) return { status: "TABLE_NOT_LOADED", rates: [], blankCount: 0 };
+      const supplierName = String(supplier?.["Supplier Name"] ?? "").trim().toLowerCase();
+      if (!supplierName) return { status: "SUPPLIER_NOT_IDENTIFIED", rates: [], blankCount: 0 };
+
+      const matches = taxRateTable.filter(row =>
+        String(row?.["Supplier/Customer"] ?? "").trim().toLowerCase() === supplierName
+      );
+      if (!matches.length) return { status: "NOT_FOUND", rates: [], blankCount: 0 };
+
+      const rates = [];
+      let blankCount = 0;
+      for (const row of matches) {
+        const value = row?.["Used VAT code"];
+        const text = value == null ? "" : String(value).trim();
+        if (!text) { blankCount += 1; continue; }
+        if (!rates.includes(text)) rates.push(text); // drop only genuinely identical values
+      }
+      return { status: rates.length ? "FOUND" : "BLANK", rates, blankCount, matchCount: matches.length };
+    }
+
+    function renderSupplierTaxRates(result) {
+      const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[c]);
+      const label = "🏷️ Used VAT code(s):";
+      let body;
+      switch (result?.status) {
+        case "FOUND":
+          body = `<strong>${result.rates.map(esc).join(" | ")}</strong>` +
+            (result.blankCount
+              ? ` <span style="color:#666;">(${result.blankCount} matching record(s) with blank Used VAT code ignored)</span>`
+              : "");
+          break;
+        case "BLANK":
+          body = `<span class="app-warning">Not available (Used VAT code is blank in supplier tax table)</span>`;
+          break;
+        case "NOT_FOUND":
+          body = `Not found in supplier tax table`;
+          break;
+        case "SUPPLIER_NOT_IDENTIFIED":
+          body = `Supplier not identified`;
+          break;
+        default:
+          body = `<span class="app-warning">⚠️ Supplier tax table (VATSupplierTaxRates_tb.json) not loaded</span>`;
+      }
+      return `<div id="supplierTaxRatesInfo" style="margin-bottom:8px;">${label} ${body}` +
+        ` <span style="color:#666;">(reference: VATSupplierTaxRates_tb.json)</span></div>`;
+    }
 
     // ------------------------------------------------------------
     // Early Initiated Status check
@@ -3373,6 +3435,16 @@ travelBlocks.forEach(block => {
 
         // STEP 5 — VAT Extraction and Classification Table
         extractTaxClassifications(text, supplier, company, approver, tva);
+        // STEP 5b — Supplier Tax Rate(s) reference info at the TOP of "VAT & Diagnostic Details" (#dbg).
+        // Runs after STEP 5 because extractTaxClassifications() resets #dbg. Isolated so it can never block processing.
+        try {
+          document.getElementById("dbg")?.insertAdjacentHTML(
+            "afterbegin",
+            renderSupplierTaxRates(getSupplierTaxRates(supplier, SupplierTaxRates))
+          );
+        } catch (taxRateErr) {
+          console.error("Supplier Tax Rate lookup failed:", taxRateErr);
+        }
         // STEP 6 — Load supplier-specific segment lines from JSON
         if (supplier) await loadAndDisplaySupplierSegments(supplier);
           // Add a server call that will send a compac payload for validation;
@@ -4574,12 +4646,21 @@ travelBlocks.forEach(block => {
       console.error("❌ Error loading cons_GroupSupplierSegments_qry.json:", histErr);
     }
 
+    // Supplier Tax Rates table is loaded separately (same pattern as Supplier History).
+    // The file is Windows-1252 encoded, so fetchJsonAnyEncoding() is reused.
+    let SupplierTaxRates = null;
+    try {
+      SupplierTaxRates = await fetchJsonAnyEncoding("json/VATSupplierTaxRates_tb.json");
+    } catch (taxErr) {
+      console.error("❌ Error loading VATSupplierTaxRates_tb.json:", taxErr);
+    }
+
     console.log("✅ All JSON tables loaded successfully");
-    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory };
+    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory, SupplierTaxRates };
 
   } catch (err) {
     console.error("❌ Error loading JSON data:", err);
-    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [] };
+    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [], SupplierTaxRates: null };
   }
 }
   
