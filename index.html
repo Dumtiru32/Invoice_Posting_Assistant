@@ -59,6 +59,11 @@
           <button type="button" role="menuitem" data-command="run-ocr">Run OCR</button>
           <button type="button" role="menuitem" data-command="open-ai">Open AI Assistant</button>
           <button type="button" role="menuitem" data-command="toggle-posting-recommender" id="menuPostingRecommender" aria-checked="true">✔ Posting recommendation</button>
+          <div class="menu-separator" role="separator" style="border-top:1px solid var(--line);margin:4px 0;"></div>
+          <div class="menu-group-label" style="padding:4px 10px;color:var(--text-muted);font-size:11px;">Month-end closing (block posting)</div>
+          <button type="button" role="menuitemcheckbox" data-command="toggle-closing-lock" data-lock="consumablesRC" aria-checked="false">☐ Consumables Report (RC)</button>
+          <button type="button" role="menuitemcheckbox" data-command="toggle-closing-lock" data-lock="gildanRC" aria-checked="false">☐ GILDAN Consumables Report</button>
+          <button type="button" role="menuitemcheckbox" data-command="toggle-closing-lock" data-lock="ico" aria-checked="false">☐ ICO Reports (CT customers)</button>
         </div>
       </div>
       <div class="menu-item">

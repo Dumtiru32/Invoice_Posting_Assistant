@@ -1791,14 +1791,146 @@
     return html + FOOTER + `</div>`;
   }
 
+  // ==========================================================
+  // Month-end closing locks (Tools menu)
+  // When a report is finalised, invoices that would land in it must not be posted.
+  // A lock is ACTIVE when it is switched on in this browser (Tools menu, localStorage)
+  // OR in the shared file json/ClosingLocks.json (central switch for all users).
+  // Matching is done on the recommended combination(s) AND on the current PO combination.
+  // ==========================================================
+  const CLOSING_LOCKS = [
+    {
+      id: "consumablesRC",
+      label: "Consumables Report (RC)",
+      message: "Do not post any RC invoices for the reporting month! (Consumables Report is closed)",
+      seg4: ["609007", "601101", "607598", "605039"]
+    },
+    {
+      id: "gildanRC",
+      label: "GILDAN Consumables Report",
+      message: "Do not post any GILDAN RC invoices for the reporting month! (GILDAN Consumables Report is closed)",
+      seg4: ["609007", "607598", "605039"],
+      seg6: ["GILDAN"]
+    },
+    {
+      id: "ico",
+      label: "ICO Reports (CT customers)",
+      message: "Do not post any CT (intercompany) invoices for the reporting month! (ICO Reports are closed)",
+      seg6Prefix: "CT"
+    }
+  ];
+  const CLOSING_STORAGE_KEY = "postingRecommender.closingLocks";
+  const CLOSING_CENTRAL_URL = "json/ClosingLocks.json";
+  const closingLocal = {};
+  let closingCentral = {};
+  let closingCentralInfo = null;
+  try {
+    const saved = JSON.parse((global.localStorage && global.localStorage.getItem(CLOSING_STORAGE_KEY)) || "{}");
+    CLOSING_LOCKS.forEach(l => { closingLocal[l.id] = saved[l.id] === true; });
+  } catch (_) { /* storage blocked — all locks off locally */ }
+
+  function notifyClosingLocks() {
+    try { global.dispatchEvent && global.dispatchEvent(new Event("closing-locks-changed")); } catch (_) { }
+  }
+
+  // Central file format: { "consumablesRC": true, "gildanRC": false, "ico": true, "period": "2026-11", "updatedBy": "Name" }
+  function setCentralClosingLocks(data) {
+    closingCentral = {};
+    if (data && typeof data === "object") {
+      CLOSING_LOCKS.forEach(l => { closingCentral[l.id] = data[l.id] === true; });
+      closingCentralInfo = { period: data.period || null, updatedBy: data.updatedBy || null };
+    }
+    notifyClosingLocks();
+  }
+
+  function setClosingLock(id, on) {
+    if (!CLOSING_LOCKS.some(l => l.id === id)) return false;
+    closingLocal[id] = !!on;
+    try { global.localStorage && global.localStorage.setItem(CLOSING_STORAGE_KEY, JSON.stringify(closingLocal)); } catch (_) { }
+    notifyClosingLocks();
+    return closingLocal[id];
+  }
+
+  // [{ id, label, local, central, active }]
+  function getClosingLocks() {
+    return CLOSING_LOCKS.map(l => ({
+      id: l.id, label: l.label,
+      local: !!closingLocal[l.id], central: !!closingCentral[l.id],
+      active: !!closingLocal[l.id] || !!closingCentral[l.id]
+    }));
+  }
+
+  function lockMatches(lock, seg) {
+    if (!Array.isArray(seg) || seg.length < 6) return false;
+    const s4 = str(seg[3]), s6 = upper(seg[5]);
+    if (lock.seg4 && !lock.seg4.includes(s4)) return false;
+    if (lock.seg6 && !lock.seg6.includes(s6)) return false;
+    if (lock.seg6Prefix && !s6.startsWith(lock.seg6Prefix)) return false;
+    return true;
+  }
+
+  // Collects the combinations of a result: recommended (also "for reference"), PO, Travel/Transport lines.
+  function resultCombinations(result) {
+    const out = [];
+    const add = (seg, source) => { if (Array.isArray(seg)) out.push({ seg, source }); };
+    if (!result || result.status !== "ok") return out;
+    if (result.mode === "PO") {
+      (result.groups || []).forEach((g, i) => {
+        const tag = (result.groups.length > 1 ? `PO distribution ${i + 1} — ` : "");
+        add(g.recommended && g.recommended.combination, tag + "recommended");
+        add(g.poCombination, tag + "current PO");
+      });
+    } else if (result.mode === "Transport_NPO") {
+      add(result.recommended && result.recommended.combination, "recommended");
+    } else if (result.mode === "Travel_NPO") {
+      (result.lines || []).forEach(l => add(l.combination, `line ${l.line} (${l.traveller})`));
+    }
+    return out;
+  }
+
+  // [{ lock, sources: [..] }] for every ACTIVE lock that matches the result.
+  function checkClosingLocks(result) {
+    const combos = resultCombinations(result);
+    const hits = [];
+    CLOSING_LOCKS.forEach(lock => {
+      if (!closingLocal[lock.id] && !closingCentral[lock.id]) return;
+      const sources = [...new Set(combos.filter(c => lockMatches(lock, c.seg)).map(c => c.source))];
+      if (sources.length) hits.push({ lock, sources, central: !!closingCentral[lock.id] });
+    });
+    return hits;
+  }
+
+  function renderClosingLockBanner(result) {
+    const hits = checkClosingLocks(result);
+    if (!hits.length) return "";
+    return hits.map(h => `<div class="posting-rec-closing-lock" role="alert" style="margin:0 0 8px;padding:8px 10px;border-radius:5px;background:#b00020;color:#fff;font-weight:700;">` +
+      `⛔ ${esc(h.lock.message)}` +
+      `<div style="font-weight:400;font-size:11px;margin-top:3px;">Matched on: ${esc(h.sources.join("; "))}` +
+      `${h.central ? ` · set centrally${closingCentralInfo && closingCentralInfo.period ? " for " + esc(closingCentralInfo.period) : ""}` : " · set in Tools menu"}</div></div>`).join("");
+  }
+
+  // Load the shared switch file once (optional — missing file = no central locks).
+  try {
+    if (typeof global.fetch === "function" && global.location && /^https?:|^file:/.test(global.location.protocol)) {
+      global.fetch(CLOSING_CENTRAL_URL, { cache: "no-store" })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => { if (d) setCentralClosingLocks(d); })
+        .catch(() => { /* no central file */ });
+    }
+  } catch (_) { }
+
   function renderPostingRecommendation(result) {
     if (!result || result.status === "disabled") return "";
     if (result.status !== "ok") {
       return `<div class="posting-rec-card posting-rec-muted">🧮 Posting recommendation not available: ${esc(result.reason || result.error || "")}</div>`;
     }
-    if (result.mode === "Transport_NPO") return renderTransport(result);
-    if (result.mode === "Travel_NPO") return renderTravel(result);
-    return renderPO(result);
+    let html;
+    if (result.mode === "Transport_NPO") html = renderTransport(result);
+    else if (result.mode === "Travel_NPO") html = renderTravel(result);
+    else html = renderPO(result);
+    // Closing-lock banner(s) at the very top of the card.
+    const banner = renderClosingLockBanner(result);
+    return banner ? html.replace(/(<div class="posting-rec-card"[^>]*>)/, `$1${banner}`) : html;
   }
 
   // ==========================================================
@@ -1845,6 +1977,8 @@
     validateAgainstSOP, calculateCandidateEvidence, rankSegmentCombinations,
     classifyConfidence, evaluatePOCombination, recommendPostingSegments,
     renderPostingRecommendation, backtest, setEnabled,
+    // Month-end closing locks
+    getClosingLocks, setClosingLock, setCentralClosingLocks, checkClosingLocks,
     repairMojibake, getPassOnCustomerRule, applyPackingCustomerRule, detectEquipmentCategory,
     isForbiddenDefaultLike, parseWarehouseRefs, buildRealEstateIndex, matchWarehouse, resolveApalloc, forbiddenCustomerRule,
     // NPO helpers

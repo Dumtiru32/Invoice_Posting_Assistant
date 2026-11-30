@@ -4703,6 +4703,27 @@ travelBlocks.forEach(block => {
     };
     updatePostingRecommenderMenu();
 
+    // Month-end closing locks: ☑ active in this browser, 🔒 active centrally (json/ClosingLocks.json).
+    const updateClosingLockMenu = () => {
+      const locks = window.PostingRecommender?.getClosingLocks ? window.PostingRecommender.getClosingLocks() : [];
+      document.querySelectorAll('[data-command="toggle-closing-lock"]').forEach((item) => {
+        const lock = locks.find((l) => l.id === item.dataset.lock);
+        if (!lock) { item.disabled = true; return; }
+        item.disabled = lock.central;   // a central lock cannot be switched off locally
+        item.setAttribute("aria-checked", String(lock.active));
+        item.textContent = (lock.central ? "🔒 " : lock.local ? "☑ " : "☐ ") + lock.label + (lock.central ? " (central)" : "");
+      });
+    };
+    // Re-renders the current recommendation card so the closing banner appears/disappears at once.
+    const refreshPostingCard = () => {
+      const card = document.querySelector("#manualSugest .posting-rec-card");
+      if (card && window.__lastPostingRecommendation && window.PostingRecommender) {
+        card.outerHTML = window.PostingRecommender.renderPostingRecommendation(window.__lastPostingRecommendation);
+      }
+    };
+    updateClosingLockMenu();
+    window.addEventListener("closing-locks-changed", () => { updateClosingLockMenu(); refreshPostingCard(); });
+
     const closeMenus = () => {
       document.querySelectorAll(".menu-item.open").forEach((item) => {
         item.classList.remove("open");
@@ -4753,6 +4774,13 @@ travelBlocks.forEach(block => {
           setDesktopStatus(nowEnabled
             ? "Posting recommendation enabled (applies from the next processed invoice)"
             : "Posting recommendation disabled");
+        }
+        if (command === "toggle-closing-lock" && window.PostingRecommender?.setClosingLock) {
+          const lock = window.PostingRecommender.getClosingLocks().find((l) => l.id === control.dataset.lock);
+          if (lock && !lock.central) {
+            const on = window.PostingRecommender.setClosingLock(lock.id, !lock.local);
+            setDesktopStatus(`${lock.label}: ${on ? "closed — posting warnings ON" : "open — posting warnings OFF"}`);
+          }
         }
         if (command === "show-help") {
           alert("Select a PDF, choose Process Invoice, and review the validation panels. Tools contains Base64, OCR, and AI actions.");
