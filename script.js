@@ -2289,6 +2289,7 @@ function detectDocumentType(text) {
     let APAnalysis = [];
     let SupplierHistory = [];   // cons_GroupSupplierSegments_qry.json (loaded once at startup)
     let SupplierTaxRates = null; // VATSupplierTaxRates_tb.json (null = not loaded / failed to load)
+    let SupplierIBANGroup = null; // rep18SuppIBANGroup_qry.json (null = not loaded / failed to load)
 
     (async () => {
       const data = await loadJSONData();
@@ -2302,6 +2303,7 @@ function detectDocumentType(text) {
       APAnalysis = data.APAnalysis;
       SupplierHistory = data.SupplierHistory || [];
       SupplierTaxRates = Array.isArray(data.SupplierTaxRates) ? data.SupplierTaxRates : null;
+      SupplierIBANGroup = data.SupplierIBANGroup ?? null; // structure is validated by ibanValidation.js
     })();
 
     // ------------------------------------------------------------
@@ -2406,6 +2408,8 @@ function detectDocumentType(text) {
       window.__lastPoRows = [];        // reset cached PO rows
       window.__lastApprover = null;    // reset approver from previous invoice
       window.__lastInvoice = null;     // reset invoice object
+      window.__lastIbanCheck = null;   // reset IBAN check result (masked values only)
+      window.__ibanCheckRunId = (window.__ibanCheckRunId || 0) + 1; // invalidates a still-running OCR check
 
       
       const aiMsgs = document.getElementById("ap-ai-messages");
@@ -2636,6 +2640,31 @@ function detectDocumentType(text) {
         }
     }
             
+
+        // --------------------------------------------------
+        // IBAN VALIDATION — rep18SuppIBANGroup_qry (ibanValidation.js)
+        // Shown before the PO / NPO line. Isolated so it can never block processing.
+        // Text check runs now; an OCR fallback (if needed) runs after the results are shown.
+        // --------------------------------------------------
+        let ibanOcrPending = null;
+        const ibanRunId = window.__ibanCheckRunId;
+        try {
+          if (window.IbanValidation) {
+            const ibanCheck = window.IbanValidation.checkTextPhase({
+              table: SupplierIBANGroup,
+              supplierVAT,
+              text
+            });
+            window.__lastIbanCheck = ibanCheck.result;
+            ibanOcrPending = ibanCheck.pendingOcr;
+            output += window.IbanValidation.renderIbanCheck(ibanCheck.result);
+          } else {
+            output += `<div id="ibanCheckStatus" class="app-warning" role="status">⚠️ IBAN check could not run [ERROR]<br>ibanValidation.js is not loaded.<br>🔎 <strong>Verify the IBAN manually on the invoice.</strong></div>`;
+          }
+        } catch (ibanErr) {
+          console.warn("IBAN check failed:", ibanErr?.name || "Error");
+          output += `<div id="ibanCheckStatus" class="app-warning" role="status">⚠️ IBAN check could not run [ERROR]<br>Technical error during the IBAN check.<br>🔎 <strong>Verify the IBAN manually on the invoice.</strong></div>`;
+        }
 
         //Check if SullplierType ends with PO or NPO
         
@@ -3520,6 +3549,19 @@ travelBlocks.forEach(block => {
         
 
         res.innerHTML = output;
+
+        // IBAN OCR fallback — runs only when the IBAN was not found in the PDF text.
+        // Updates #ibanCheckStatus in place; ignored if another invoice was processed meanwhile.
+        if (ibanOcrPending && window.IbanValidation) {
+          window.IbanValidation.runOcrPhase(ibanOcrPending, { file, pdfjsLib, renderPageToImage })
+            .then(finalIbanResult => {
+              if (window.__ibanCheckRunId !== ibanRunId) return;
+              window.__lastIbanCheck = finalIbanResult;
+              const ibanEl = document.getElementById("ibanCheckStatus");
+              if (ibanEl) ibanEl.outerHTML = window.IbanValidation.renderIbanCheck(finalIbanResult);
+            })
+            .catch(ocrErr => console.warn("IBAN OCR check failed:", ocrErr?.name || "Error"));
+        }
         // Example placements inside your existing processBtn success branch:
           window.__lastSupplier = supplier || null;
           window.__lastCompany  = company || null;
@@ -4655,12 +4697,23 @@ travelBlocks.forEach(block => {
       console.error("❌ Error loading VATSupplierTaxRates_tb.json:", taxErr);
     }
 
+    // Supplier IBAN table (rep18SuppIBANGroup_qry) is loaded separately so a problem
+    // with it never blocks the other tables. Only the error name is logged (no data).
+    let SupplierIBANGroup = null;
+    try {
+      SupplierIBANGroup = window.IbanValidation?.loadIbanTable
+        ? await window.IbanValidation.loadIbanTable("json/rep18SuppIBANGroup_qry.json")
+        : await fetchJsonAnyEncoding("json/rep18SuppIBANGroup_qry.json");
+    } catch (ibanErr) {
+      console.error("❌ Error loading rep18SuppIBANGroup_qry.json:", ibanErr?.name || "Error");
+    }
+
     console.log("✅ All JSON tables loaded successfully");
-    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory, SupplierTaxRates };
+    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory, SupplierTaxRates, SupplierIBANGroup };
 
   } catch (err) {
     console.error("❌ Error loading JSON data:", err);
-    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [], SupplierTaxRates: null };
+    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [], SupplierTaxRates: null, SupplierIBANGroup: null };
   }
 }
   
