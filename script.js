@@ -2865,6 +2865,14 @@ if (supplierTypeRaw.endsWith("NPO")) {
         const currencyMatch = text.match(/\b(EUR|USD|GBP|RON|CHF|JPY|€)\b/i);
         const currency = currencyMatch ? currencyMatch[1].toUpperCase() : "Unknown";
         output += `💱 Currency detected: <strong>${currency}</strong>\n`;
+        // Currency validation (alert only) — reuses the `currency` value detected above.
+        // EUR (any case) and the € symbol are treated as EUR. "Unknown" (not detected)
+        // keeps the existing behavior: no currency alert is added.
+        const normalizedCurrency = String(currency ?? "").trim().toUpperCase();
+        if (normalizedCurrency && normalizedCurrency !== "UNKNOWN" &&
+            normalizedCurrency !== "EUR" && normalizedCurrency !== "€") {
+          output += `<span class="app-warning">⚠️ <strong>Invoice currency is not EUR. Detected currency: ${normalizedCurrency}.</strong></span>\n`;
+        }
               
         
         // 🔑 Special Keyword Detection (Manual "All" rows) — checks PDF text + matched PO fields
