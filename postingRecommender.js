@@ -142,6 +142,40 @@
         seg3: "6110100", seg4: "602209", seg5: "12001" }
     ],
 
+    // Rental of equipment (SOP procedure, Dec 2026). Trigger: PO Item Description starts with "RENT".
+    //   [CompanyID].141.6110040.602209.12001.[Customer].999.[CompanyLocation].[FleetNumber].99999
+    // Fleet numbers: the INVOICE is decisive. Candidates from PO Seg9 (if not AA99999999/AA99999998)
+    // and the PO Header Description are used only when they appear on the invoice; in addition the
+    // invoice is scanned for every PoolEquipment "Label No" and for equipment numbers after labels
+    // such as "Equip.Nr.". One set of entries is generated per fleet number found on the invoice.
+    // Each fleet is looked up in PoolEquipment_qry.json ("Label No"); one entry per applicable row:
+    //   Customer_Entity = CompanyID → Seg6 [Cost Center User], Seg9 [FleetNumber]
+    //   Customer_Entity ≠ CompanyID → Seg6 "CT" + Customer_Entity, Seg9 [Cost Center User]
+    // Description: Item Description [+ (FleetNumber) when CT] + rental period.
+    rentalRule: {
+      enabled: true,
+      itemDescriptionPattern: /^\s*RENT/i,
+      groupDescriptionPattern: /^\s*(?:RENT|HUUR)/i,        // additional indicator (PoolEquipment "Group Description")
+      seg2: "141", seg3: "6110040", seg4: "602209", seg5: "12001",
+      costThroughPrefix: "CT",
+      fleetBrackets: ["(", ")"],
+      // Labels on the invoice that precede an equipment / fleet number (leading zeros are ignored).
+      equipmentNumberLabels: /(?:EQUIP(?:MENT)?\.?\s*N(?:R|O|UMMER|UMBER)|FLEET\s*N(?:R|O|UMBER)|VLOOT\s*N(?:R|UMMER)|TRUCK\s*N(?:R|O)|MACHINE\s*N(?:R|O)|TOESTEL\s*N(?:R|UMMER))\.?\s*[:#]?\s*/gi,
+      // PoolEquipment labels that are purely numeric need at least this many digits to be matched
+      // anywhere in the invoice text (short numbers collide with amounts, postcodes …).
+      minNumericLabelLength: 6,
+      // Invoice labels followed by two dates (rental-only fallback when the Multiperiod validation
+      // finds no range, e.g. "Huurperiode : 05.11.2026 30.11.2026" without a dash).
+      invoicePeriodLabels: /(?:HUURPERIODE|HUUR\s*PERIODE|RENTAL\s*PERIOD|RENT\s*PERIOD|PERIODE\s*DE\s*LOCATION|MIETZEITRAUM)/gi,
+      // Header word that precedes the rental period when the Multiperiod validation finds nothing.
+      periodKeyword: /\bRENTAL\b/i,
+      // The existing High-worker rental rule (GL 6110100) keeps precedence when it matches.
+      yieldToRules: ["High-worker rental rule"],
+      missingFleet: "FLEET?",
+      missingCustomer: "CUSTOMER?",
+      missingPeriod: "[PERIOD?]"
+    },
+
     // Overhead clients (confirmed): Seg6 → Seg5. COMPANY keeps the PO Seg5 (e.g. 19002 for team events).
     // Default-like values that are NOT allowed (SOP Step 2.4). They are replaced by the real
     // default and flagged. Patterns catch other look-alikes (e.g. 998, AA99997, AA99999996).
@@ -793,6 +827,274 @@
       block[2] === eq.block[2] && block[3] === eq.block[3];
   }
 
+  // ---------- Rental (PoolEquipment_qry.json) ----------
+  const fleetKey = v => upper(v).replace(/[^A-Z0-9]/g, "").replace(/^0+(?=\d)/, "");
+  const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const poolIndexCache = new WeakMap();
+
+  // PoolEquipment rows indexed by "Label No" (and "Nummer", the same number without dash).
+  function buildPoolEquipmentIndex(pool) {
+    if (!Array.isArray(pool) || !pool.length) return null;
+    let idx = poolIndexCache.get(pool);
+    if (idx) return idx;
+    const byKey = new Map();
+    pool.forEach(r => {
+      const label = str(r["Label No"]);
+      if (!label) return;
+      [label, str(r["Nummer"])].map(fleetKey).filter(Boolean).forEach(k => {
+        if (!byKey.has(k)) byKey.set(k, []);
+        if (!byKey.get(k).includes(r)) byKey.get(k).push(r);
+      });
+    });
+    idx = { byKey, rows: pool, labels: [...new Set(pool.map(r => str(r["Label No"])).filter(Boolean))] };
+    poolIndexCache.set(pool, idx);
+    return idx;
+  }
+
+  function lookupFleet(fleet, poolIdx) {
+    if (!poolIdx) return [];
+    return poolIdx.byKey.get(fleetKey(fleet)) || [];
+  }
+
+  // True when the fleet number (or its PoolEquipment "Nummer" form) is written in the text.
+  // "60010-26" also matches "60010 26", "60010/26" and "6001026"; leading zeros are accepted
+  // ("000000000090714307" = 90714307).
+  function fleetInText(fleet, text, poolRows) {
+    const t = upper(text);
+    if (!t) return false;
+    const forms = new Set([upper(fleet)]);
+    (poolRows || []).forEach(r => { forms.add(upper(r["Label No"])); forms.add(upper(r["Nummer"])); });
+    return [...forms].filter(Boolean).some(f => {
+      const body = f.replace(/^0+(?=\d)/, "").split(/[\s\-./]+/).filter(Boolean).map(escRe).join("[\\s\\-./]?");
+      return body && new RegExp(`(?<![A-Z0-9])0*${body}(?![A-Z0-9])`).test(t);
+    });
+  }
+
+  // Fleet numbers written in a free text (PO Header Description). Tokens are confirmed against
+  // PoolEquipment; tokens with the typical "99999-999" format are also kept when not in the table.
+  function extractFleetsFromText(text, poolIdx) {
+    const out = [];
+    const re = /(?<![A-Z0-9])([A-Z]{0,2}\d{3,9}(?:\s?-\s?\d{1,4})?)(?![A-Z0-9])/g;
+    const t = upper(text);
+    let m;
+    while ((m = re.exec(t)) !== null) {
+      const token = m[1].replace(/\s+/g, "");
+      const rows = lookupFleet(token, poolIdx);
+      const known = rows.length > 0;
+      if (!known && !/^\d{5}-\d{1,4}$/.test(token)) continue;
+      const fleet = known ? str(rows[0]["Label No"]) : token;
+      if (!out.some(f => fleetKey(f.fleet) === fleetKey(fleet))) out.push({ fleet, known });
+    }
+    return out;
+  }
+
+  // Fleet numbers found in the invoice text:
+  //   (a) every PoolEquipment "Label No" written on the invoice (short purely numeric labels excluded);
+  //   (b) numbers after equipment labels ("Equip.Nr.: 000000000090714307" → 90714307).
+  function findFleetsOnInvoice(invoiceText, poolIdx) {
+    const rr = POSTING_RECOMMENDER_CONFIG.rentalRule;
+    const out = [];
+    const add = (fleet, known, how) => {
+      if (!out.some(f => fleetKey(f.fleet) === fleetKey(fleet))) out.push({ fleet, known, how });
+    };
+    const text = str(invoiceText);
+    if (!text) return out;
+    if (poolIdx) {
+      poolIdx.labels.forEach(label => {
+        const k = fleetKey(label);
+        if (/^\d+$/.test(k) && k.length < rr.minNumericLabelLength) return;
+        if (fleetInText(label, text, lookupFleet(label, poolIdx))) add(label, true, "PoolEquipment label on invoice");
+      });
+    }
+    const re = new RegExp(rr.equipmentNumberLabels.source + "([A-Z]{0,2}\\d[\\d\\-]{2,})", "gi");
+    let m;
+    while ((m = re.exec(upper(text))) !== null) {
+      const raw = m[1].replace(/-+$/, "").replace(/^0+(?=\d)/, "");
+      if (!raw) continue;
+      const rows = lookupFleet(raw, poolIdx);
+      add(rows.length ? str(rows[0]["Label No"]) : raw, rows.length > 0, "equipment number on invoice");
+    }
+    return out;
+  }
+
+  // Rental period: (1) Multiperiod validation on the invoice text, (2) Multiperiod validation on the
+  // PO Header Description, (3) the period / month written after "RENTAL" in the PO Header Description.
+  const PERIOD_MONTHS = "JAN(?:UARY|UARI|VIER)?|FEB(?:RUARY|RUARI)?|FEVRIER|MAR(?:CH)?|MAART|MARS|APR(?:IL)?|AVRIL|MAY|MEI|MAI|JUN(?:E|I)?|JUIN|JUL(?:Y|I)?|JUILLET|AUG(?:UST|USTUS)?|AOUT|SEP(?:T(?:EMBER)?)?|SEPTEMBRE|OCT(?:OBER)?|OKT(?:OBER)?|OCTOBRE|NOV(?:EMBER)?|NOVEMBRE|DEC(?:EMBER)?|DECEMBRE";
+  function periodAfterKeyword(header) {
+    const rr = POSTING_RECOMMENDER_CONFIG.rentalRule;
+    const raw = upper(header);
+    const kr = raw.search(rr.periodKeyword);
+    if (kr < 0) return null;
+    const rawRest = raw.slice(kr).replace(rr.periodKeyword, "");
+    if (typeof global.findMultiPeriodRanges === "function") {
+      const r = global.findMultiPeriodRanges(rawRest)[0];
+      if (r && r.normalized) return r.normalized;
+    }
+    // Month names are matched on the accent-free text (FEVRIER, AOUT, DECEMBRE …).
+    const rest = normUpper(rawRest);
+    const pats = [
+      new RegExp(`^\\s*(?:(?:${PERIOD_MONTHS})\\s*(?:-|TO|TOT|AU)\\s*)?(?:${PERIOD_MONTHS})(?:\\s+(?:19|20|21)?\\d{2})?\\b`),
+      /^\s*Q[1-4]\s*(?:19|20|21)?\d{2}\b/
+    ];
+    for (const p of pats) { const m = rest.match(p); if (m) return m[0].trim(); }
+    const num = rawRest.match(/^[\s:.\-]*(\d{1,2}\s*[\/.\-]\s*(?:19|20|21)?\d{2})(?![\d])/);
+    if (num) return num[1].replace(/\s+/g, "");
+    return null;
+  }
+
+  // "Huurperiode : 05.11.2026 30.11.2026" / "Huurperiode van 05.11.2026 - tot 30.11.2026" → "05/11/2026 - 30/11/2026".
+  function periodAfterInvoiceLabel(invoiceText) {
+    const rr = POSTING_RECOMMENDER_CONFIG.rentalRule;
+    const t = upper(invoiceText);
+    if (!t) return null;
+    const D = "(\\d{1,2})[./-](\\d{1,2})[./-]((?:19|20|21)?\\d{2})";
+    const re = new RegExp(rr.invoicePeriodLabels.source + `\\s*(?:[:]|VAN|FROM|DU|VOM)?\\s*(?:[:]\\s*)?${D}\\s*(?:-|TOT|TO|AU|BIS|T/M)?\\s*(?:-\\s*)?(?:TOT|TO|AU|BIS)?\\s*${D}`, "gi");
+    const m = re.exec(t);
+    if (!m) return null;
+    const pad = v => String(v).padStart(2, "0");
+    const yr = v => (String(v).length === 2 ? "20" + v : String(v));
+    const a = [pad(m[1]), pad(m[2]), yr(m[3])], b = [pad(m[4]), pad(m[5]), yr(m[6])];
+    const n = x => +(x[2] + x[1] + x[0]);
+    if (+a[1] > 12 || +b[1] > 12 || n(a) > n(b)) return null;
+    return `${a.join("/")} - ${b.join("/")}`;
+  }
+
+  function detectRentalPeriod(invoiceText, headers) {
+    const ranges = typeof global.findMultiPeriodRanges === "function" && str(invoiceText)
+      ? global.findMultiPeriodRanges(invoiceText) : [];
+    if (ranges.length) {
+      const distinct = [...new Set(ranges.map(r => r.normalized))];
+      return { period: distinct[0], source: "invoice (Multiperiod validation)", others: distinct.slice(1) };
+    }
+    const labelled = periodAfterInvoiceLabel(invoiceText);
+    if (labelled) return { period: labelled, source: "invoice (rental period label)", others: [] };
+    for (const h of headers) {
+      const r = typeof global.findMultiPeriodRanges === "function" ? global.findMultiPeriodRanges(h)[0] : null;
+      if (r && r.normalized) return { period: r.normalized, source: "PO Header Description (Multiperiod validation)", others: [] };
+    }
+    for (const h of headers) {
+      const p = periodAfterKeyword(h);
+      if (p) return { period: p, source: 'PO Header Description (after "RENTAL")', others: [] };
+    }
+    return null;
+  }
+
+  // Rental context for one PO distribution group, or null when the rule does not apply.
+  function detectRentalContext(rows, itemDescriptions, po, ctx) {
+    const rr = POSTING_RECOMMENDER_CONFIG.rentalRule;
+    if (!rr || !rr.enabled) return null;
+    const rentItems = itemDescriptions.filter(d => rr.itemDescriptionPattern.test(d));
+    if (!rentItems.length) return null;
+
+    const co = upper(ctx.company?.CompanyID);
+    const poolIdx = ctx.poolEquipment;
+    const invoiceText = str(ctx.invoiceText);
+    const headers = [...new Set((rows || []).map(r => repairMojibake(str(r["PO Header Description"]))).filter(Boolean))];
+    const warnings = [], notes = [];
+    if (!poolIdx) warnings.push("PoolEquipment_qry.json is not loaded — customer / Customer_Entity cannot be determined from the fleet number.");
+
+    // 1. Fleet number(s) — the invoice is decisive.
+    const poCands = [];
+    const addPo = (fleet, src) => { if (!poCands.some(c => fleetKey(c.fleet) === fleetKey(fleet))) poCands.push({ fleet, src }); };
+    const poSeg9 = str(po?.[8]);
+    if (poSeg9 && !isDefaultSeg9(poSeg9) && !isPlaceholder(poSeg9)) addPo(poSeg9, "PO Seg9");
+    headers.forEach(h => extractFleetsFromText(h, poolIdx).forEach(f => addPo(f.fleet, "PO Header Description")));
+
+    let fleets = [], fleetSource = null;
+    const unknownFleets = [];
+    if (invoiceText) {
+      const found = [];
+      const addFound = (fleet, src, known) => {
+        if (!found.some(f => fleetKey(f.fleet) === fleetKey(fleet))) found.push({ fleet, src, known });
+      };
+      poCands.filter(c => fleetInText(c.fleet, invoiceText, lookupFleet(c.fleet, poolIdx)))
+        .forEach(c => addFound(c.fleet, `${c.src}, confirmed on the invoice`, lookupFleet(c.fleet, poolIdx).length > 0));
+      findFleetsOnInvoice(invoiceText, poolIdx).forEach(f => addFound(f.fleet, f.how, f.known));
+
+      const notOnInvoice = poCands.filter(c => !found.some(f => fleetKey(f.fleet) === fleetKey(c.fleet)));
+      if (notOnInvoice.length) {
+        warnings.push(`Fleet number(s) from the PO not found on the invoice — not used: ${notOnInvoice.map(c => `${c.fleet} (${c.src})`).join(", ")}.`);
+      }
+      if (found.length) {
+        fleets = found.map(f => f.fleet);
+        fleetSource = [...new Set(found.map(f => f.src))].join("; ");
+        found.filter(f => !f.known).forEach(f => unknownFleets.push(f.fleet));
+        if (found.length > 1) notes.push(`Fleet numbers found on the invoice: ${fleets.join(", ")}.`);
+      }
+    } else if (poCands.length) {
+      fleets = poCands.map(c => c.fleet);
+      fleetSource = [...new Set(poCands.map(c => c.src))].join("; ") + " (invoice text not available — not confirmed)";
+      warnings.push(`Invoice text not available — fleet number(s) ${fleets.join(", ")} taken from the PO without checking the invoice.`);
+    }
+    if (!fleets.length) {
+      warnings.push("Rental: no fleet number found on the invoice (PoolEquipment \"Label No\" or equipment number). Seg9 must contain the fleet number — identify it manually.");
+      fleets = [rr.missingFleet];
+    }
+
+    // 2. Rental period.
+    const per = detectRentalPeriod(invoiceText, headers);
+    const period = per ? per.period : rr.missingPeriod;
+    if (!per) warnings.push('Rental period not found (Multiperiod validation / "RENTAL" in PO Header Description) — add it to the Description.');
+    else if (per.others.length) notes.push(`Several periods on the invoice (${[per.period].concat(per.others).join("; ")}) — the first is used in the Description; check per fleet.`);
+
+    // 3. Entries per fleet × applicable PoolEquipment row.
+    const poCustomer = (() => {
+      const s6 = upper(po?.[5]);
+      const nonCust = POSTING_RECOMMENDER_CONFIG.equipmentRules.nonCustomerSeg6;
+      if (s6 && !nonCust.includes(s6)) return s6;
+      return (rows || []).map(r => upper(r["Customer"])).find(v => v && !nonCust.includes(v)) || null;
+    })();
+    const item = rentItems[0];
+    const [ob, cb] = rr.fleetBrackets;
+    const entries = [];
+    const groupIndicator = [];
+    fleets.forEach(fleet => {
+      const pr = fleet === rr.missingFleet ? [] : lookupFleet(fleet, poolIdx);
+      const distinct = [];
+      pr.forEach(r => {
+        const k = upper(r["Cost Center User"]) + "|" + upper(r["Customer_Entity"]);
+        if (!distinct.some(x => x.k === k)) distinct.push({ k, r });
+      });
+      if (!distinct.length) {
+        if (fleet !== rr.missingFleet && poolIdx) warnings.push(`Fleet ${fleet} (from the invoice) is not in PoolEquipment_qry.json ("Label No") — customer taken from the PO${poCustomer ? ` (${poCustomer})` : " (not found)"}; verify customer and entity.`);
+        entries.push({ fleet, seg6: poCustomer || rr.missingCustomer, seg9: fleet, costCenterUser: null, customerEntity: null,
+          sameEntity: null, unconfirmed: fleet !== rr.missingFleet, description: `${item} ${period}`, basis: "PO (fleet not in PoolEquipment)" });
+        return;
+      }
+      distinct.forEach(({ r }) => {
+        const ccu = upper(r["Cost Center User"]);
+        const ent = upper(r["Customer_Entity"]);
+        const gd = str(r["Group Description"]);
+        if (gd && !groupIndicator.includes(gd)) groupIndicator.push(gd);
+        const same = !ent || ent === co;
+        if (!ent) warnings.push(`Fleet ${fleet} / ${ccu || "?"}: Customer_Entity is empty in PoolEquipment — treated as the same entity (${co}); verify.`);
+        if (!ccu) warnings.push(`Fleet ${fleet}: Cost Center User is empty in PoolEquipment — identify the customer manually.`);
+        entries.push(same
+          ? { fleet, seg6: ccu || poCustomer || rr.missingCustomer, seg9: fleet, costCenterUser: ccu, customerEntity: ent || null,
+              sameEntity: true, description: `${item} ${period}`, basis: "PoolEquipment (same entity)" }
+          : { fleet, seg6: rr.costThroughPrefix + ent, seg9: ccu || rr.missingCustomer, costCenterUser: ccu, customerEntity: ent,
+              sameEntity: false, description: `${item} ${ob}${fleet}${cb} ${period}`, basis: `PoolEquipment (cost-through to ${ent})` });
+      });
+      if (distinct.length > 1) notes.push(`Fleet ${fleet} has ${distinct.length} PoolEquipment rows (Cost Center User / Customer_Entity) — one distribution entry each; split the amount accordingly.`);
+    });
+    if (fleets.length > 1) notes.push(`${fleets.length} fleet numbers → separate distribution entries; split the amount per fleet as shown on the invoice.`);
+    if (groupIndicator.length) {
+      const isRent = groupIndicator.some(g => rr.groupDescriptionPattern.test(g));
+      notes.push(isRent
+        ? `PoolEquipment Group Description confirms rental equipment (${groupIndicator.join(", ")}).`
+        : `PoolEquipment Group Description is ${groupIndicator.join(", ")} (not RENT/HUUR) — rental detected from the PO Item Description only.`);
+    }
+    if (poCustomer && entries.some(e => e.sameEntity && e.seg6 !== poCustomer)) {
+      notes.push(`PO Seg6/Customer is ${poCustomer}; the rental entries use the PoolEquipment Cost Center User.`);
+    }
+
+    return {
+      block: [rr.seg2, rr.seg3, rr.seg4, rr.seg5],
+      item, fleets, fleetSource, unknownFleets, period, periodSource: per ? per.source : null,
+      entries, warnings: [...new Set(warnings)], notes: [...new Set(notes)]
+    };
+  }
+
   // Consumables_PO + "Pass On Customer" filled on the PO.
   // Material type from PO Seg4: packing (609007/601101) or small materials (any other).
   // Packing → GL 6100000 + 609007, or 601101 for DELONGHI / KITCHENA. Small materials → GL 6121130 + 607598.
@@ -935,7 +1237,13 @@
     let maintenance = false;
     const ap = ctx.apalloc;
 
-    if (eq && eq.type !== "damage") {
+    if (ctx.rental) {
+      // Rental: first entry (all entries are listed separately in the result).
+      const e0 = ctx.rental.entries[0];
+      seg6 = e0 ? e0.seg6 : cfg.rentalRule.missingCustomer;
+      seg8 = companyLoc || po[7] || "";
+      seg9 = e0 ? e0.seg9 : cfg.rentalRule.missingFleet;
+    } else if (eq && eq.type !== "damage") {
       // SOP: [BU].111.6121030.603201.20200.99999999.999.BE94010.[fleet number].99999
       maintenance = true;
       seg6 = eq.rule.seg6;
@@ -1043,7 +1351,16 @@
       notes.push(`Building cost type from PO: Seg4 ${s4} (${s4 === "603106" ? "one-time cost" : "damage"}) → Seg5 ${s5}.`);
     }
 
-    const passOnRule = getPassOnCustomerRule(ctx.supplier, group.rows, seg6, po, historyMatches);
+    // ---- Rental rule (PO Item Description starts with RENT) — detected before Pass On / equipment ----
+    const rr = cfg.rentalRule;
+    let rental = null;
+    if (rr && rr.enabled && itemDescriptions.some(d => rr.itemDescriptionPattern.test(d))) {
+      const yielded = (rr.yieldToRules || []).filter(n => ruleNames.includes(n));
+      if (yielded.length) notes.push(`Rental rule not applied: ${yielded.join(", ")} already matched this Item Description.`);
+      else rental = detectRentalContext(group.rows, itemDescriptions, po, ctx);
+    }
+
+    const passOnRule = rental ? null : getPassOnCustomerRule(ctx.supplier, group.rows, seg6, po, historyMatches);
     if (passOnRule) {
       const req = `GL ${passOnRule.seg3} + Seg4 ${passOnRule.allowedSeg4.join(" or ")}`;
       ruleNames.push("Pass On Customer rule");
@@ -1061,7 +1378,7 @@
     }
 
     // ---- Business rule 2: Maintenance_PO equipment (Maintenance / Full Service, Damage Repair) ----
-    const equipment = detectEquipmentCategory(ctx.supplier, group.rows, itemDescriptions, po, ctx.company);
+    const equipment = rental ? null : detectEquipmentCategory(ctx.supplier, group.rows, itemDescriptions, po, ctx.company);
     if (equipment && equipment.conflict) {
       warnings.push("The PO lines of this distribution mix Maintenance & Repair, Full Service and/or Damage Repair descriptions — they must be posted on different combinations. Split the lines.");
     } else if (equipment) {
@@ -1083,12 +1400,25 @@
       }
     }
 
+    if (rental) {
+      const rb = rental.block.join(".");
+      ruleNames.push("Rental rule");
+      notes.push(`Rental (Item Description starts with RENT) → [BU].${rb}.[customer].999.[company location].[fleet number].99999; ` +
+        `fleet from ${rental.fleetSource || "—"}, period from ${rental.periodSource || "—"}.`);
+      candidates = applyHardRule(candidates, ruleRejected,
+        b => b.join(".") === rb,
+        `Rental rule: Seg2–Seg5 must be ${rb}`,
+        [rental.block], "Rental rule");
+      rental.warnings.forEach(w => warnings.push(w));
+      rental.notes.forEach(n => notes.push(n));
+    }
+
     const ranked = rankSegmentCombinations(candidates);
     rankSegmentCombinations(ruleRejected);
     // APALLOC (not for equipment maintenance / damage rules) and forbidden customers
     // Customer / location from the warehouse — not for Maintenance & Repair / Full Service (Seg6 99999999 by rule).
     const isEquipmentMaint = equipment && !equipment.conflict && equipment.type !== "damage";
-    const apalloc = isEquipmentMaint ? null : resolveApalloc(group.rows, po, ctx.realEstate, ctx.company);
+    const apalloc = (isEquipmentMaint || rental) ? null : resolveApalloc(group.rows, po, ctx.realEstate, ctx.company);
     if (apalloc) {
       ruleNames.push(apalloc.mode === "kept" ? "APALLOC (kept)" : apalloc.mode === "customer" ? "Warehouse customer rule" : "APALLOC rule");
       if (apalloc.note) notes.push(apalloc.note);
@@ -1099,7 +1429,7 @@
       ruleNames.push(`Forbidden customer rule (${forbiddenCustomer.seg6})`);
       warnings.push(forbiddenCustomer.message);
     }
-    const cctx = { company: ctx.company, poSegments: po, seg6, manualMatches, equipment, apalloc, forbiddenCustomer };
+    const cctx = { company: ctx.company, poSegments: po, seg6, manualMatches, equipment, apalloc, forbiddenCustomer, rental };
 
     const valid = [], rejected = [];
     ranked.forEach(c => {
@@ -1125,6 +1455,12 @@
       warnings.push("Two or more combinations have similar support — review the alternatives.");
     }
 
+    // Rental: Seg2–Seg5 are fixed by the rule → "Rule-based" unless a customer / fleet is missing
+    // or a fleet from the invoice is not in PoolEquipment.
+    if (top && rental && top.key === rental.block.join(".") && level === cfg.insufficientLabel) level = cfg.ruleBasedLabel;
+    if (top && rental && rental.entries.some(e => e.unconfirmed ||
+        [cfg.rentalRule.missingCustomer, cfg.rentalRule.missingFleet].includes(e.seg6) ||
+        [cfg.rentalRule.missingCustomer, cfg.rentalRule.missingFleet].includes(e.seg9))) level = cfg.insufficientLabel;
     if (top && forbiddenCustomer) level = cfg.insufficientLabel;
     if (top && apalloc && apalloc.mode === "unknown" &&
         [cfg.apallocRule.missingCustomer, cfg.apallocRule.missingSeg8].some(v => top.combination.includes(v))) {
@@ -1148,7 +1484,7 @@
     if (po && po[9] !== cfg.defaults.seg10) notes.push(`Seg10 ${po[9]} is not ${cfg.defaults.seg10} — this case is not covered by the engine; PO value kept.`);
 
     if (top) {
-      if (!equipment || equipment.conflict) {
+      if ((!equipment || equipment.conflict) && !rental) {
         const fleetContext = top.maintenance || isDamageRepair(manualMatches) ||
           supplierTypeList(ctx.supplier).some(t => cfg.fleetSupplierTypes.includes(t));
         const seg9 = top.combination[8];
@@ -1160,7 +1496,7 @@
       }
       top.composeNotes.forEach(n => notes.push(n));
 
-      if (seg6 && !top.maintenance && !equipment && top.historyRows.length >= cfg.minSupportRows) {
+      if (seg6 && !top.maintenance && !equipment && !rental && top.historyRows.length >= cfg.minSupportRows) {
         const counts = new Map();
         top.historyRows.forEach(m => counts.set(m.info.seg6, (counts.get(m.info.seg6) || 0) + m.sim));
         const total = [...counts.values()].reduce((a, b) => a + b, 0);
@@ -1172,6 +1508,22 @@
     }
     if (!historyMatches.length && !manualMatches.length) {
       warnings.push("No sufficiently similar History or Manual entry found for the Item Description.");
+    }
+
+    // Rental: one full combination + Description per fleet / PoolEquipment row (Seg2–Seg5 of the rule).
+    let rentalOut = null;
+    if (rental) {
+      const seg1 = upper(ctx.company?.CompanyID);
+      const loc = str(ctx.company?.CompanyLocation) || str(po?.[7]);
+      const seg7 = (po && po[6] && !isForbiddenDefaultLike("seg7", po[6])) ? po[6] : cfg.defaults.seg7;
+      const seg10 = (po && po[9]) || cfg.defaults.seg10;
+      const entries = rental.entries.map(e => {
+        const combination = [seg1, ...rental.block, e.seg6, seg7, loc, e.seg9, seg10];
+        return Object.assign({}, e, { combination, sopReasons: validateAgainstSOP(combination, ctx.company?.CompanyLocation) });
+      });
+      entries.filter(e => e.sopReasons.length).forEach(e =>
+        warnings.push(`Rental entry ${e.combination.join(".")}: ${e.sopReasons.join("; ")}.`));
+      rentalOut = { fleets: rental.fleets, fleetSource: rental.fleetSource, period: rental.period, periodSource: rental.periodSource, entries };
     }
 
     const changed = top && po ? top.combination.map((v, i) => upper(v) !== upper(po[i]) ? i : -1).filter(i => i >= 0) : [];
@@ -1186,6 +1538,7 @@
       rulesApplied: ruleNames,
       apalloc: apalloc ? { mode: apalloc.mode, wh: apalloc.wh, customers: apalloc.customers, seg6: apalloc.seg6, seg8: apalloc.seg8, month: apalloc.month } : null,
       forbiddenCustomer: forbiddenCustomer ? forbiddenCustomer.seg6 : null,
+      rental: rentalOut,
       recommended: top ? {
         combination: top.combination,
         confidence: top.confidence,
@@ -1198,7 +1551,7 @@
         bestMatch: top.historyRows[0] ? { description: repairMojibake(str(top.historyRows[0].row["Description"])), similarity: top.historyRows[0].sim } : null,
         fromPO: top.fromPO,
         ruleDerived: !!top.ruleDerived,
-        ruleSource: top.ruleSource || null,
+        ruleSource: top.ruleSource || (rental && level === cfg.ruleBasedLabel ? "Rental rule" : null),
         maintenanceApplied: !!top.maintenance
       } : null,
       alternatives: valid.slice(1, 1 + cfg.maxAlternatives).map(c => ({
@@ -1209,14 +1562,15 @@
     };
   }
 
-  function recommendForPO({ company, supplier, poRows, history, manualArray, realEstatePool }) {
+  function recommendForPO({ company, supplier, poRows, history, manualArray, realEstatePool, poolEquipment, invoiceText }) {
     const cfg = POSTING_RECOMMENDER_CONFIG;
     if (!Array.isArray(poRows) || !poRows.length) return { status: "skipped", reason: "No PO lines found for this invoice." };
 
     const historyPool = filterHistoryForContext(history, supplier?.["Supplier Name"], company.CompanyID);
     const idf = buildIdf(historyPool);
     const groups = groupPOLines(poRows);
-    const ctx = { company, supplier, historyPool, idf, manualArray, realEstate: buildRealEstateIndex(realEstatePool) };
+    const ctx = { company, supplier, historyPool, idf, manualArray, realEstate: buildRealEstateIndex(realEstatePool),
+                  poolEquipment: buildPoolEquipmentIndex(poolEquipment), invoiceText };
 
     return {
       status: "ok",
@@ -1765,6 +2119,23 @@
         html += `<div class="posting-rec-row"><span class="posting-rec-label">PO comparison:</span> ${diff}</div>`;
       }
 
+      if (g.rental && g.rental.entries.length) {
+        const th = 'style="text-align:left;padding:3px 6px;"';
+        const td = 'style="padding:3px 6px;"';
+        html += `<div class="posting-rec-row"><span class="posting-rec-label">Rental distribution entries:</span> fleet from ${esc(g.rental.fleetSource || "—")}, period ${esc(g.rental.period)} (${esc(g.rental.periodSource || "not found")})</div>`;
+        html += `<table class="posting-rec-table" style="border-collapse:collapse;width:100%;font-size:12px;margin:4px 0;">
+          <thead><tr style="background:var(--surface-blue);"><th ${th}>#</th><th ${th}>Fleet</th><th ${th}>Cost Center User</th>
+          <th ${th}>Customer_Entity</th><th ${th}>Combination</th><th ${th}>Description</th></tr></thead><tbody>`;
+        g.rental.entries.forEach((e, j) => {
+          html += `<tr style="border-top:1px solid var(--line-soft);"><td ${td}>${j + 1}</td><td ${td}>${esc(e.fleet)}${e.unconfirmed ? " ⚠️ not in PoolEquipment" : ""}</td>
+            <td ${td}>${esc(e.costCenterUser || "—")}</td>
+            <td ${td}>${esc(e.customerEntity || "—")}${e.sameEntity === false ? " (CT)" : ""}</td>
+            <td ${td}>${renderCombination(e.combination)}${e.sopReasons.length ? ` <span class="posting-rec-warning" style="display:inline;">${esc(e.sopReasons.join("; "))}</span>` : ""}</td>
+            <td ${td}>${esc(e.description)}</td></tr>`;
+        });
+        html += `</tbody></table>`;
+      }
+
       if (r) {
         const ev = [];
         if (g.rulesApplied && g.rulesApplied.length) ev.push(`Business rule(s) applied: ${esc(g.rulesApplied.join(", "))}`);
@@ -1879,6 +2250,7 @@
         const tag = (result.groups.length > 1 ? `PO distribution ${i + 1} — ` : "");
         add(g.recommended && g.recommended.combination, tag + "recommended");
         add(g.poCombination, tag + "current PO");
+        ((g.rental && g.rental.entries) || []).forEach((e, j) => add(e.combination, `${tag}rental entry ${j + 1} (${e.fleet})`));
       });
     } else if (result.mode === "Transport_NPO") {
       add(result.recommended && result.recommended.combination, "recommended");
@@ -1980,7 +2352,8 @@
     // Month-end closing locks
     getClosingLocks, setClosingLock, setCentralClosingLocks, checkClosingLocks,
     repairMojibake, getPassOnCustomerRule, applyPackingCustomerRule, detectEquipmentCategory,
-    isForbiddenDefaultLike, parseWarehouseRefs, buildRealEstateIndex, matchWarehouse, resolveApalloc, forbiddenCustomerRule,
+    isForbiddenDefaultLike, parseWarehouseRefs,
+    buildPoolEquipmentIndex, detectRentalContext, detectRentalPeriod, extractFleetsFromText, findFleetsOnInvoice, buildRealEstateIndex, matchWarehouse, resolveApalloc, forbiddenCustomerRule,
     // NPO helpers
     detectTransportClients, recommendTransportNPO, recommendTravelNPO,
     parseTravelLines, findPresEmployee, presClientShares, parseVatSummary, approverSeg6

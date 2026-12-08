@@ -2290,6 +2290,7 @@ function detectDocumentType(text) {
     let SupplierHistory = [];   // cons_GroupSupplierSegments_qry.json (loaded once at startup)
     let SupplierTaxRates = null; // VATSupplierTaxRates_tb.json (null = not loaded / failed to load)
     let SupplierIBANGroup = null; // rep18SuppIBANGroup_qry.json (null = not loaded / failed to load)
+    let PoolEquipment = [];     // PoolEquipment_qry.json (rental rule in postingRecommender.js)
 
     (async () => {
       const data = await loadJSONData();
@@ -2304,6 +2305,7 @@ function detectDocumentType(text) {
       SupplierHistory = data.SupplierHistory || [];
       SupplierTaxRates = Array.isArray(data.SupplierTaxRates) ? data.SupplierTaxRates : null;
       SupplierIBANGroup = data.SupplierIBANGroup ?? null; // structure is validated by ibanValidation.js
+      PoolEquipment = Array.isArray(data.PoolEquipment) ? data.PoolEquipment : [];
     })();
 
     // ------------------------------------------------------------
@@ -3428,6 +3430,7 @@ travelBlocks.forEach(block => {
                 poRows: recPoRows,
                 history: SupplierHistory,
                 manualArray,
+                poolEquipment: PoolEquipment,   // rental rule (PoolEquipment_qry.json)
                 // NPO engines (Transport_NPO / Travel_NPO)
                 invoiceText: text,
                 pres: Pres,
@@ -4708,12 +4711,21 @@ travelBlocks.forEach(block => {
       console.error("❌ Error loading rep18SuppIBANGroup_qry.json:", ibanErr?.name || "Error");
     }
 
+    // PoolEquipment table (rental rule of the posting recommendation) — loaded separately,
+    // a problem with it never blocks the other tables.
+    let PoolEquipment = [];
+    try {
+      PoolEquipment = await fetchJsonAnyEncoding("json/PoolEquipment_qry.json");
+    } catch (poolErr) {
+      console.error("❌ Error loading PoolEquipment_qry.json:", poolErr);
+    }
+
     console.log("✅ All JSON tables loaded successfully");
-    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory, SupplierTaxRates, SupplierIBANGroup };
+    return { Approver, Company, Manual, Supplier, Exception, PoData, Pres, APAnalysis, SupplierHistory, SupplierTaxRates, SupplierIBANGroup, PoolEquipment };
 
   } catch (err) {
     console.error("❌ Error loading JSON data:", err);
-    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [], SupplierTaxRates: null, SupplierIBANGroup: null };
+    return { Approver: [], Company: [], Manual: [], Supplier: [], Exception: [], PoData: [], Pres:[], APAnalysis: [], SupplierHistory: [], SupplierTaxRates: null, SupplierIBANGroup: null, PoolEquipment: [] };
   }
 }
   
