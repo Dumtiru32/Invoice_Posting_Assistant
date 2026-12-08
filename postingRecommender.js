@@ -803,7 +803,7 @@
     if (!rule.supplierTypes.some(t => types.includes(t.toLowerCase()))) return null;
 
     const passOn = [...new Set((rows || []).map(r => upper(r["Pass On Customer"]))
-      .filter(v => v && v !== "NULL"))];
+      .filter(v => v && v !== "NULL" && v !== "NO"))];
     if (!passOn.length) return null;
 
     const poSeg3 = str(po?.[2]), poSeg4 = str(po?.[3]);

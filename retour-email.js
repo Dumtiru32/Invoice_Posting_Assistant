@@ -26,15 +26,20 @@
     po:     "PO-related issue",
     vat:    "Missing / incorrect VAT number",
     tax:    "Missing tax information",
-    credit: "Incomplete credit note"
+    credit: "Incomplete credit note",
+    bank:   "Unmatched bank account"
   };
+
+  // Subject for the "Unmatched bank account" template.
+  // The approved "Unmatched bank account.msg" does not show a subject line in the extract,
+  // so the template name is used. CONFIRM with the business and change it here only.
+  const BANK_SUBJECT = "Unmatched bank account";
 
   // ---------- helpers ----------
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
   const EMAIL_RE = "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\-]+(?:\\.[A-Za-z0-9\\-]+)*\\.[A-Za-z]{2,}";
-
   function extractEmails(text) {
     if (!text) return [];
     const isOwn = (e) => CONFIG.ownDomains.some(d => e.endsWith("@" + d) || e.endsWith("." + d));
@@ -43,6 +48,39 @@
     const all = [...new Set((text.match(new RegExp(EMAIL_RE, "g")) || []).map(e => e.toLowerCase()))].filter(e => !isOwn(e));
     const score = (e) => labeled.has(e) ? 0 : /invoice|factur|billing|account|boekhoud|finance|compta|debit|admin/.test(e) ? 1 : 2;
     return all.sort((x, y) => score(x) - score(y));   // "Email:" matches first
+  }
+
+  // ---------- Unmatched bank account helpers ----------
+  // Read-only use of window.__lastIbanCheck (set by script.js from ibanValidation.js).
+  // ibanValidation.js never exposes the full IBAN detected on the invoice (masked only),
+  // so the AP user types it from the PDF; rep18 IBANs come from result.rep18Accounts.
+  const normIban = (v) => (window.IbanValidation?.normalizeIban
+    ? window.IbanValidation.normalizeIban(v)
+    : String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, ""));
+  const isIbanShaped = (v) => /^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$/.test(v);   // same rule as ibanValidation.js
+  const groupIban = (v) => String(v || "").replace(/(.{4})(?=.)/g, "$1 ");   // same display grouping as ibanValidation.js
+  const rep18Ibans = (check) => (check?.rep18Accounts || [])
+    .filter(a => a && a.valid && a.value)
+    .map(a => a.value);
+
+  function bankInfoHtml(typedIban) {
+    const check = window.__lastIbanCheck;
+    if (!check) return "⚠️ No IBAN check result is available for this invoice.";
+    const reg = rep18Ibans(check);
+    const lines = [`IBAN check status: <strong>${esc(check.status)}</strong>`];
+    lines.push(reg.length
+      ? `rep18 IBAN(s): ${esc(reg.map(groupIban).join(", "))}`
+      : "⚠️ No valid rep18 IBAN is available – this template cannot be completed.");
+    const detected = check.detectedMasked || [];
+    if (detected.length) lines.push(`Detected on invoice (masked): ${esc(detected.join(", "))}`);
+    if (check.status === "MATCHED") lines.push("⚠️ The registered IBAN was found on this invoice – confirm that this email is needed.");
+    const typed = normIban(typedIban);
+    if (isIbanShaped(typed) && detected.length) {
+      lines.push(detected.some(m => m.slice(-4) === typed.slice(-4))
+        ? "✅ Last 4 characters match a value detected on the invoice."
+        : "⚠️ Last 4 characters do not match any value detected on the invoice – check the PDF.");
+    }
+    return lines.join("<br>");
   }
 
   // ---------- template (mirrors RejectedEmailTemplate.docx) ----------
@@ -120,6 +158,18 @@
             ...tail("credit note", d.invoiceNumber, "due to incomplete information")
           ]
         };
+      case "bank":
+        // Wording from the approved "Unmatched bank account.msg" (no bold in the extract).
+        return {
+          subject: BANK_SUBJECT,
+          blocks: [
+            greet,
+            { p: `Our records list the registered IBAN as ${d.rep18Ibans}, while the invoice shows different bank details.` },
+            { p: `To help us verify the proposed payment change, could you please provide a bank certificate issued within the last month for the account ending in ${d.invoiceIbanLast4} (${d.invoiceIban})?` },
+            { p: "Thank you for helping us verify the updated details." },
+            { p: "Kind regards," }
+          ]
+        };
     }
     return null;
   }
@@ -142,13 +192,13 @@
     { id: "po-consumed", kind: "po",     poReason: "consumed", label: "PO – fully consumed" },
     { id: "vat",         kind: "vat",    label: "VAT number missing / incorrect" },
     { id: "tax",         kind: "tax",    label: "Tax information missing" },
-    { id: "credit",      kind: "credit", label: "Credit note incomplete" }
+    { id: "credit",      kind: "credit", label: "Credit note incomplete" },
+    { id: "bank",        kind: "bank",   label: "Unmatched bank account" }
   ];
 
   function showForm() {
     const box = $("ap-ai-messages");
     if (!box) return;
-
     const supplier = window.__lastSupplier;
     const text = window.__lastPdfText;
     if (!supplier || !text) {
@@ -157,8 +207,8 @@
       box.scrollTop = box.scrollHeight;
       return;
     }
-
     $("retour-form")?.remove();
+
     const emails = extractEmails(text);
     const company = window.__lastCompany;
     const cid = company?.CompanyID || CONFIG.fallbackCompanyId;
@@ -176,6 +226,11 @@
         <div id="rt-po-wrap" style="display:none;">
           <label class="ap-ai-small">Correct PO</label>
           <input id="rt-correct-po" style="width:100%;" placeholder="PO-${esc(cid)}-XXXXXXXX">
+        </div>
+        <div id="rt-bank-wrap" style="display:none;">
+          <label class="ap-ai-small" for="rt-invoice-iban">IBAN shown on the invoice (type it from the PDF)</label>
+          <input id="rt-invoice-iban" style="width:100%;" placeholder="Full IBAN as printed on the invoice">
+          <div class="ap-ai-small" id="rt-bank-info"></div>
         </div>
         <div class="ap-ai-small" style="margin-top:6px;">2. Supplier email ${emails.length ? `(${emails.length} found – "Email:" matches first)` : "(none found – type it)"}</div>
         <input id="rt-to" list="rt-emails" style="width:100%;" value="${esc(emails[0] || "")}" placeholder="supplier@example.com">
@@ -199,6 +254,13 @@
       });
       const needsPo = selected.kind === "po" && PO_REASONS[selected.poReason].needsPo;
       $("rt-po-wrap").style.display = needsPo ? "" : "none";
+      const isBank = selected.kind === "bank";
+      $("rt-bank-wrap").style.display = isBank ? "" : "none";
+      if (isBank) $("rt-bank-info").innerHTML = bankInfoHtml($("rt-invoice-iban").value);
+    });
+
+    $("rt-invoice-iban").addEventListener("input", () => {
+      $("rt-bank-info").innerHTML = bankInfoHtml($("rt-invoice-iban").value);
     });
 
     const collect = () => {
@@ -208,8 +270,22 @@
       const errors = [];
       if (!selected) errors.push("Choose a reason first.");
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) errors.push("Enter a valid recipient address.");
-      if (!inv) errors.push("Invoice number was not detected – check it manually before sending.");
+      // The approved bank-account template does not use the invoice number, so it is not required there.
+      if (!inv && selected?.kind !== "bank") errors.push("Invoice number was not detected – check it manually before sending.");
       if (selected?.kind === "po" && PO_REASONS[selected.poReason].needsPo && !correctPo) errors.push("Enter the correct PO number.");
+      let bank = {};
+      if (selected?.kind === "bank") {
+        const reg = rep18Ibans(window.__lastIbanCheck);
+        const invoiceIban = normIban($("rt-invoice-iban").value);
+        if (!reg.length) errors.push("No valid rep18 IBAN is available for this supplier – the template cannot be completed.");
+        if (!isIbanShaped(invoiceIban)) errors.push("Enter the full IBAN shown on the invoice.");
+        else if (reg.includes(invoiceIban)) errors.push("The IBAN entered is already registered in rep18 – the bank account is not unmatched.");
+        bank = {
+          rep18Ibans: reg.map(groupIban).join(", "),
+          invoiceIban: groupIban(invoiceIban),
+          invoiceIbanLast4: invoiceIban.slice(-4)
+        };
+      }
       if (errors.length) { $("rt-note").innerHTML = "⚠️ " + errors.join("<br>⚠️ "); return null; }
 
       const email = buildEmail(selected.kind, {
@@ -218,7 +294,8 @@
         poReason: selected.poReason, correctPo,
         ourVat: company?.CompanyBTW || CONFIG.fallbackVat,
         peppol: CONFIG.peppolMailbox(cid),
-        creditMailbox: CONFIG.creditMailbox(cid)
+        creditMailbox: CONFIG.creditMailbox(cid),
+        ...bank
       });
       return { to, ...email };
     };
