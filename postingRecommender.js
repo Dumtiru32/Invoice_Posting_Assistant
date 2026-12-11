@@ -59,6 +59,33 @@
     damageLabelPatterns: [/DAMAGE/i],
     fleetSupplierTypes: ["CarRepair_PO"],
 
+    // CarRepair_PO and car Capital Purchases (new car acquisition).
+    //  - Fleet number (Seg9) is mandatory. Order: PO Seg9 → PO Header Description → PDF invoice.
+    //    Format 77xxx-n… (e.g. 77103-1730); in Oracle WITHOUT hyphen (771031730).
+    //    Several fleets in the PO Header Description → the one written on the invoice is used.
+    //  - Manual rows whose client is a customer placeholder (e.g. "TerexCustomer"): Seg6 must be
+    //    identified manually from the driver assigned to the car in the damage period.
+    carRule: {
+      enabled: true,
+      supplierTypes: ["CarRepair_PO"],
+      fleetPattern: /(?<![A-Z0-9])(77\d{3})\s*-\s*(\d{1,6})(?![0-9])/g,   // hyphenated form in free text
+      compactPattern: /^77\d{4,11}$/,                                    // Oracle form (no hyphen)
+      // Capital purchase = new car: text patterns, or PO GL starting with "2" together with a car context.
+      capitalPatterns: [/AANKOOP\s+(?:NIEUWE?\s+)?(?:WAGEN|AUTO|VOERTUIG|BEDRIJFSWAGEN)/i, /NIEUWE\s+(?:WAGEN|AUTO)/i,
+                        /\bNEW\s+(?:CAR|VEHICLE)\b/i, /ACHAT\s+(?:NOUVEAU\s+)?(?:VEHICULE|VOITURE)/i],
+      capitalSeg3Prefixes: ["2"],
+      customerPlaceholders: ["TEREXCUSTOMER", "CUSTOMER", "[CUSTOMER]"],
+      // Car repair / periodic maintenance (not capital purchases): default segments are not allowed.
+      // Seg8 = Company.CompanyLocation; Seg6 default (99999999 / empty) → Manual client (e.g. POOL) or CUSTOMER?.
+      defaultSeg6: ["", "99999999", "NULL"],
+      defaultSeg8: ["AA99999"],
+      missingLocation: "LOC?",
+      // Capital purchase (new car): Seg8 (Location) as in the Manual table (ManualLocatiion), default AA99999.
+      capitalSeg8: "AA99999",
+      missingFleet: "FLEET?",
+      missingCustomer: "CUSTOMER?"
+    },
+
     // Maintenance_PO — equipment rules (SOP 3.0 §5, confirmed by business).
     // The category is detected from the PO Item Description and is a HARD rule:
     // History/Manual candidates with another Seg2–Seg5 block are rejected
@@ -110,7 +137,16 @@
       // Material type: packing if PO GL is 6100000, PO Seg4 is 609007/601101, or most similar
       // History rows are on GL 6100000. Rule is NOT applied to catering GLs (coffee, cups…).
       excludedSeg3: ["6151160"],
-      historyPackingShare: 0.5
+      historyPackingShare: 0.5,
+      // RC vs NRC is decided ONLY by the PO "Pass On Customer" field:
+      //   filled (customer name, YES …)  → RC  : packing 609007 (601101 DELONGHI/KITCHENA), small materials 607598
+      //   empty / NULL / NO              → NRC : packing 601101, small materials 607508
+      notPassOnValues: ["NULL", "NO", "N/A", "NA", "NONE", "-"],
+      nrcPackingSeg4: "601101",
+      nrcSmallMaterialsSeg4: "607508",
+      nrcSmallMaterialsSeg3: "6151020",           // used only when the PO GL is the packing GL 6100000
+      // PO Seg4 values that already say "small materials" — History may not turn them into packing.
+      smallMaterialsPoSeg4: ["607508", "607598"]
     },
 
     // GL 6100000 (packing): Seg4 follows the customer — 601101 for DELONGHI / KITCHENA, 609007 otherwise.
@@ -181,6 +217,9 @@
     // default and flagged. Patterns catch other look-alikes (e.g. 998, AA99997, AA99999996).
     forbiddenDefaultLike: {
       enabled: true,
+      // Seg6: 99999998 (and other 9999999x look-alikes) is never recommended, even when on the PO.
+      // 99999999 stays valid (equipment maintenance, capital purchases ...).
+      seg6: { values: ["99999998"], pattern: /^9999999[0-8]$/ },
       seg7: { values: ["997"], pattern: /^99[0-8]$/ },
       seg8: { values: ["AA99998"], pattern: /^AA9999[0-8]$/ },
       seg9: { values: ["AA99999997", "AA99999998"], pattern: /^AA9999999[0-8]$/ }
@@ -543,9 +582,9 @@
     const req2 = SOP_RULES.seg5RequiresSeg2[s5];
     if (req2 && s2 !== req2.seg2 && !(req2.exceptCustomers || []).includes(s6)) reasons.push(`Seg5 ${s5} requires Seg2 ${req2.seg2}`);
 
-    ["seg7", "seg8", "seg9"].forEach((k, i) => {
-      const v = seg[6 + i];
-      if (isForbiddenDefaultLike(k, v)) reasons.push(`${SEGMENT_NAMES[6 + i]} ${v} is a default-like value that is not allowed`);
+    ["seg6", "seg7", "seg8", "seg9"].forEach((k, i) => {
+      const v = seg[5 + i];
+      if (isForbiddenDefaultLike(k, v)) reasons.push(`${SEGMENT_NAMES[5 + i]} ${v} is a default-like value that is not allowed`);
     });
     if (s6 === POSTING_RECOMMENDER_CONFIG.apallocRule.seg6 && s8 !== POSTING_RECOMMENDER_CONFIG.apallocRule.missingSeg8 &&
         !POSTING_RECOMMENDER_CONFIG.apallocRule.seg8Pattern.test(s8)) {
@@ -1095,40 +1134,172 @@
     };
   }
 
+  // ---------- CarRepair_PO / car Capital Purchase ----------
+  // Oracle form of a car fleet number: "77103-1730" → "771031730".
+  const carFleetOracle = v => upper(v).replace(/[\s\-]+/g, "");
+
+  // Hyphenated car fleet numbers in a free text → Oracle form, unique.
+  function extractCarFleets(text) {
+    const cr = POSTING_RECOMMENDER_CONFIG.carRule;
+    const out = [];
+    const re = new RegExp(cr.fleetPattern.source, "g");
+    const t = upper(text);
+    let m;
+    while ((m = re.exec(t)) !== null) {
+      const f = m[1] + m[2];
+      if (!out.includes(f)) out.push(f);
+    }
+    return out;
+  }
+
+  // True when the fleet (Oracle form) is written on the invoice, with or without hyphen.
+  function carFleetOnInvoice(fleet, invoiceText) {
+    const t = upper(invoiceText);
+    if (!t || !fleet) return false;
+    if (extractCarFleets(t).includes(fleet)) return true;
+    return new RegExp(`(?<![0-9])${fleet}(?![0-9])`).test(t.replace(/(\d)[\s\-](?=\d)/g, "$1"));
+  }
+
+  // Car context for one PO distribution, or null when the supplier / PO is not a car case.
+  function detectCarContext(rows, itemDescriptions, po, manualMatches, ctx) {
+    const cr = POSTING_RECOMMENDER_CONFIG.carRule;
+    if (!cr || !cr.enabled) return null;
+    const types = supplierTypeList(ctx.supplier).map(t => t.toLowerCase());
+    const isCarRepair = cr.supplierTypes.some(t => types.includes(t.toLowerCase()));
+    const headers = [...new Set((rows || []).map(r => repairMojibake(str(r["PO Header Description"]))).filter(Boolean))];
+    const texts = itemDescriptions.concat(headers);
+    const poSeg3 = str(po?.[2]);
+    const poSeg9 = str(po?.[8]);
+    const poSeg9Fleet = poSeg9 && !isDefaultSeg9(poSeg9) && !isPlaceholder(poSeg9) ? carFleetOracle(poSeg9) : null;
+    const headerFleets = [];
+    headers.forEach(h => extractCarFleets(h).forEach(f => { if (!headerFleets.includes(f)) headerFleets.push(f); }));
+    const hasCarFleet = headerFleets.length > 0 || (poSeg9Fleet && cr.compactPattern.test(poSeg9Fleet));
+    // Capital purchase: confirmed by the new-car wording. A balance-sheet PO account (e.g. 2799999)
+    // alone is NOT enough when the Item Description matches a car repair / maintenance Manual row.
+    const textCapital = texts.some(t => cr.capitalPatterns.some(p => p.test(t)));
+    const repairManual = isCarRepair && manualMatches.some(m => cr.supplierTypes.some(t => upper(m.manual.OperationType) === upper(t)));
+    const glCapital = cr.capitalSeg3Prefixes.some(x => poSeg3.startsWith(x)) && (isCarRepair || hasCarFleet);
+    const capital = textCapital || (glCapital && !repairManual);
+    if (!isCarRepair && !capital) return null;
+    const poOnBalanceSheetForRepair = !capital && glCapital;
+
+    const warnings = [], notes = [];
+    if (poOnBalanceSheetForRepair) {
+      warnings.push(`The PO is on balance-sheet account ${poSeg3} (Seg2 ${str(po?.[1])}), but the Item Description is a car repair / maintenance — post it as a repair (P&L), not as a capital purchase.`);
+    }
+    const invoiceText = str(ctx.invoiceText);
+    const label = capital ? "Capital purchase (new car)" : "CarRepair_PO";
+    let fleet = null, fleetSource = null;
+
+    // 1. PO Seg9
+    if (poSeg9Fleet) {
+      fleet = poSeg9Fleet; fleetSource = "PO Seg9";
+      if (fleet !== upper(poSeg9)) notes.push(`PO Seg9 ${poSeg9} written without hyphen for Oracle → ${fleet}.`);
+      if (invoiceText && !carFleetOnInvoice(fleet, invoiceText) && extractCarFleets(invoiceText).length) {
+        warnings.push(`PO Seg9 fleet ${fleet} is not on the invoice; the invoice shows ${extractCarFleets(invoiceText).join(", ")} — check the fleet number.`);
+      }
+    }
+    // 2. PO Header Description
+    if (!fleet && headerFleets.length) {
+      const onInv = invoiceText ? headerFleets.filter(f => carFleetOnInvoice(f, invoiceText)) : [];
+      if (headerFleets.length === 1) {
+        fleet = headerFleets[0]; fleetSource = "PO Header Description" + (onInv.length ? ", confirmed on the invoice" : "");
+        if (invoiceText && !onInv.length && capital) warnings.push(`Fleet ${fleet} from the PO Header Description is not found on the invoice — verify.`);
+      } else if (onInv.length === 1) {
+        fleet = onInv[0]; fleetSource = "PO Header Description, the one written on the invoice";
+        notes.push(`Several fleet numbers in the PO Header Description (${headerFleets.join(", ")}) — ${fleet} is the one on the invoice.`);
+      } else {
+        warnings.push(`Several fleet numbers in the PO Header Description (${headerFleets.join(", ")})` +
+          (invoiceText ? (onInv.length ? ` and ${onInv.length} of them on the invoice` : " and none on the invoice") : " and no invoice text") +
+          " — choose the fleet number manually.");
+      }
+    }
+    // 3. PDF invoice
+    if (!fleet && !headerFleets.length && invoiceText) {
+      const invFleets = extractCarFleets(invoiceText);
+      if (invFleets.length === 1) { fleet = invFleets[0]; fleetSource = "PDF invoice"; }
+      else if (invFleets.length > 1) warnings.push(`Several fleet numbers on the invoice (${invFleets.join(", ")}) — choose the fleet number manually.`);
+    }
+    if (fleet) notes.push(`${label}: fleet number ${fleet} (from ${fleetSource}; Oracle form without hyphen).`);
+    else warnings.push(`${label}: the fleet number (Seg9, format 77xxx-n, posted without hyphen) is mandatory and was not found in PO Seg9, ` +
+      `PO Header Description${capital ? " or the PDF invoice" : " or the invoice"} — identify it manually.`);
+
+    // Customer placeholder in Manual (e.g. TerexCustomer) → Seg6 identified manually from the driver.
+    const placeholders = cr.customerPlaceholders.map(upper);
+    const customerManuals = isCarRepair ? manualMatches.filter(m => placeholders.includes(upper(m.manual.ManualClient))) : [];
+    const customerBlocks = new Set(customerManuals.map(m => m.block.join(".")));
+    // Real Manual client per Seg2–Seg5 block (e.g. POOL for periodic maintenance), used when the PO Seg6 is a default.
+    const manualClientByBlock = new Map();
+    if (isCarRepair) manualMatches.forEach(m => {
+      const c = upper(m.manual.ManualClient);
+      if (c && !placeholders.includes(c) && !isPlaceholder(c)) manualClientByBlock.set(m.block.join("."), c);
+    });
+    // Capital purchase: Seg8 from the matching Manual row (ManualLocatiion), else the configured default.
+    let capitalSeg8 = null;
+    if (capital) {
+      const withLoc = manualMatches.find(m => str(m.manual.ManualLocatiion) && !isPlaceholder(m.manual.ManualLocatiion));
+      capitalSeg8 = withLoc ? upper(withLoc.manual.ManualLocatiion) : cr.capitalSeg8;
+      const poSeg8 = upper(po?.[7]);
+      if (poSeg8 && poSeg8 !== capitalSeg8) {
+        warnings.push(`PO Seg8 ${poSeg8} differs from the capital-purchase location ${capitalSeg8}${withLoc ? " (Manual)" : ""} — ${capitalSeg8} recommended.`);
+      }
+    }
+    return {
+      label, capital, isCarRepair, fleet, fleetSource, headerFleets, capitalSeg8,
+      customerBlocks, manualClientByBlock, customerManualLabels: customerManuals.map(m => m.label),
+      warnings, notes
+    };
+  }
+
   // Consumables_PO + "Pass On Customer" filled on the PO.
   // Material type from PO Seg4: packing (609007/601101) or small materials (any other).
   // Packing → GL 6100000 + 609007, or 601101 for DELONGHI / KITCHENA. Small materials → GL 6121130 + 607598.
+  // Consumables_PO: RC / NRC from the PO "Pass On Customer" field (the only source).
+  //   RC  (filled)      → packing GL 6100000 + 609007 (601101 DELONGHI/KITCHENA); small materials 607598
+  //   NRC (empty / NO)  → packing GL 6100000 + 601101; small materials 607508 (PO GL kept)
+  // Material type: PO GL 6100000 or PO Seg4 609007/601101 = packing (RC also uses History when the PO is unclear).
   function getPassOnCustomerRule(supplier, rows, seg6, po, historyMatches) {
     const rule = POSTING_RECOMMENDER_CONFIG.passOnCustomerRule;
     if (!rule || !rule.enabled) return null;
     const types = supplierTypeList(supplier).map(t => t.toLowerCase());
     if (!rule.supplierTypes.some(t => types.includes(t.toLowerCase()))) return null;
 
-    const passOn = [...new Set((rows || []).map(r => upper(r["Pass On Customer"]))
-      .filter(v => v && v !== "NULL" && v !== "NO"))];
-    if (!passOn.length) return null;
-
     const poSeg3 = str(po?.[2]), poSeg4 = str(po?.[3]);
     if (rule.excludedSeg3.includes(poSeg3)) return null;
 
+    const passOn = [...new Set((rows || []).map(r => upper(r["Pass On Customer"]))
+      .filter(v => v && !rule.notPassOnValues.includes(v)))];
+    const rc = passOn.length > 0;
+
+    const poPacking = poSeg3 === rule.packingSeg3 || rule.packingSeg4.includes(poSeg4);
     let histPacking = false;
-    if (historyMatches && historyMatches.length) {
+    if (rc && !poPacking && !rule.smallMaterialsPoSeg4.includes(poSeg4) && historyMatches && historyMatches.length) {
       let pk = 0, all = 0;
       historyMatches.forEach(m => { all += m.sim; if (m.info.block[1] === rule.packingSeg3) pk += m.sim; });
       histPacking = all > 0 && pk / all >= rule.historyPackingShare;
     }
-    const poPacking = poSeg3 === rule.packingSeg3 || rule.packingSeg4.includes(poSeg4);
     const packing = poPacking || histPacking;
+    const basis = packing && !poPacking ? "History" : "PO GL/Seg4";
+
+    if (!rc) {
+      // NRC: the PO GL is kept for small materials (unless it is the packing GL).
+      const smallSeg3 = poSeg3 && poSeg3 !== rule.packingSeg3 ? poSeg3 : rule.nrcSmallMaterialsSeg3;
+      return {
+        rc: false, passOn: [], special: false, basis,
+        materialType: packing ? "packing material" : "small materials",
+        seg3: packing ? rule.packingSeg3 : smallSeg3,
+        allowedSeg3: packing ? [rule.packingSeg3] : [smallSeg3],
+        allowedSeg4: [packing ? rule.nrcPackingSeg4 : rule.nrcSmallMaterialsSeg4]
+      };
+    }
 
     const special = rule.specialCustomers.map(upper);
     const isSpecial = special.includes(upper(seg6)) ||
       passOn.some(p => special.some(s => p === s || p.includes(s)));
     const smallSeg3 = rule.smallMaterialsAllowedSeg3.includes(poSeg3) ? poSeg3 : rule.smallMaterialsSeg3;
     return {
-      passOn,
-      special: isSpecial,
+      rc: true, passOn, special: isSpecial, basis,
       materialType: packing ? "packing material" : "small materials",
-      basis: packing && !poPacking ? "History" : "PO GL/Seg4",
       seg3: packing ? rule.packingSeg3 : smallSeg3,
       allowedSeg3: packing ? [rule.packingSeg3] : rule.smallMaterialsAllowedSeg3,
       allowedSeg4: packing
@@ -1268,8 +1439,29 @@
       const poSeg8 = isForbiddenDefaultLike("seg8", po[7]) ? "" : po[7];
       seg8 = seg8Exception ? (poSeg8 || companyLoc) : (companyLoc || poSeg8 || "");
     }
+    if (ctx.car && !ctx.rental) {
+      seg9 = ctx.car.fleet || cfg.carRule.missingFleet;
+      if (ctx.car.capital) {
+        // Capital purchase (balance sheet): Seg6 / Seg8 as on the PO (e.g. 99999999 / AA99999).
+        seg6 = upper(po[5]) || seg6;
+        seg8 = ctx.car.capitalSeg8 || cfg.carRule.capitalSeg8;
+      }
+      if (!ctx.car.capital) {
+        // Car damage repair / periodic maintenance: no default segments.
+        seg8 = companyLoc || cfg.carRule.missingLocation;
+        if (cfg.carRule.defaultSeg6.includes(upper(seg6)) || upper(seg6) === cfg.apallocRule.missingCustomer) {
+          seg6 = ctx.car.manualClientByBlock.get(block.join(".")) || cfg.carRule.missingCustomer;
+        }
+      }
+      if (ctx.car.customerBlocks.has(block.join("."))) seg6 = cfg.carRule.missingCustomer;
+    }
     if (ctx.forbiddenCustomer && upper(seg6) === upper(ctx.forbiddenCustomer.seg6)) {
       seg6 = cfg.forbiddenCustomerPlaceholder;
+    }
+    // Forbidden default-like Seg6 (e.g. 99999998): capital purchase -> valid default 99999999,
+    // otherwise the customer must be identified.
+    if (isForbiddenDefaultLike("seg6", seg6)) {
+      seg6 = (ctx.car && ctx.car.capital) ? "99999999" : cfg.forbiddenCustomerPlaceholder;
     }
 
     if (block[0] !== cfg.defaults.seg2 && !maintenance && !cfg.seg2ExceptionCustomers.includes(seg6)) {
@@ -1307,7 +1499,11 @@
 
     // ---- Business rule 1: Consumables_PO + Pass On Customer ----
     // ---- Rule 0a: GL 6100000 packing Seg4 follows the customer ----
-    const pk = applyPackingCustomerRule(candidates, seg6);
+    // Consumables_PO: Seg4 on GL 6100000 depends on RC/NRC (Pass On Customer) → handled by the RC/NRC rule.
+    const pcr = cfg.passOnCustomerRule;
+    const isConsumables = pcr && pcr.enabled &&
+      supplierTypeList(ctx.supplier).some(t => pcr.supplierTypes.some(x => x.toLowerCase() === t.toLowerCase()));
+    const pk = isConsumables ? { candidates, changed: false } : applyPackingCustomerRule(candidates, seg6);
     candidates = pk.candidates;
     if (pk.changed) {
       ruleNames.push("Packing customer rule");
@@ -1363,17 +1559,20 @@
     const passOnRule = rental ? null : getPassOnCustomerRule(ctx.supplier, group.rows, seg6, po, historyMatches);
     if (passOnRule) {
       const req = `GL ${passOnRule.seg3} + Seg4 ${passOnRule.allowedSeg4.join(" or ")}`;
-      ruleNames.push("Pass On Customer rule");
-      notes.push(`Pass On Customer (${passOnRule.passOn.join(", ")}) on a Consumables_PO invoice, ${passOnRule.materialType} (from ${passOnRule.basis}) → ${req}` +
-        (passOnRule.special && passOnRule.materialType === "packing material" ? " (DELONGHI / KITCHENA)." : "."));
+      const ruleName = passOnRule.rc ? "Pass On Customer rule (RC)" : "No Pass On Customer rule (NRC)";
+      ruleNames.push(ruleName);
+      notes.push(passOnRule.rc
+        ? `RC — Pass On Customer (${passOnRule.passOn.join(", ")}), ${passOnRule.materialType} (from ${passOnRule.basis}) → ${req}` +
+          (passOnRule.special && passOnRule.materialType === "packing material" ? " (DELONGHI / KITCHENA)." : ".")
+        : `NRC — Pass On Customer is empty on the PO, ${passOnRule.materialType} (from ${passOnRule.basis}) → ${req}.`);
       const base = poBlock || [cfg.defaults.seg2, passOnRule.seg3, "", "12001"];
       candidates = applyHardRule(candidates, ruleRejected,
         b => passOnRule.allowedSeg3.includes(b[1]) && passOnRule.allowedSeg4.includes(b[2]),
-        `Pass On Customer rule: ${req}`,
+        `${ruleName}: ${req}`,
         passOnRule.allowedSeg4.map(s4 => [base[0], passOnRule.seg3, s4, base[3]]),
-        "Pass On Customer rule");
+        ruleName);
       if (po && (!passOnRule.allowedSeg3.includes(po[2]) || !passOnRule.allowedSeg4.includes(po[3]))) {
-        warnings.push(`PO GL ${po[2]} / Seg4 ${po[3]} does not follow the Pass On Customer rule (expected ${req}).`);
+        warnings.push(`PO GL ${po[2]} / Seg4 ${po[3]} does not follow the ${passOnRule.rc ? "RC" : "NRC"} rule (expected ${req}).`);
       }
     }
 
@@ -1415,10 +1614,27 @@
 
     const ranked = rankSegmentCombinations(candidates);
     rankSegmentCombinations(ruleRejected);
+    // CarRepair_PO / car Capital Purchase: fleet number (Seg9) and customer placeholder (Seg6).
+    const car = (rental || (equipment && !equipment.conflict)) ? null : detectCarContext(group.rows, itemDescriptions, po, manualMatches, ctx);
+    if (car) {
+      ruleNames.push(car.capital ? "Capital purchase car rule" : "CarRepair rule");
+      car.warnings.forEach(w => warnings.push(w));
+      car.notes.forEach(n => notes.push(n));
+      if (!car.capital && po) {
+        if (cfg.carRule.defaultSeg8.includes(upper(po[7])) || isForbiddenDefaultLike("seg8", po[7]))
+          warnings.push(`PO Seg8 ${po[7]} is a default value — not allowed for car repair / maintenance. Use the company location ${str(ctx.company?.CompanyLocation) || "(Company.CompanyLocation missing)"}.`);
+        if (cfg.carRule.defaultSeg6.includes(upper(po[5])))
+          warnings.push(`PO Seg6 ${po[5] || "empty"} is a default value — not allowed for car repair / maintenance.`);
+        if (!str(ctx.company?.CompanyLocation)) warnings.push("Company.CompanyLocation is missing for the detected company — Seg8 cannot be set.");
+      }
+      if (car.customerManualLabels.length) {
+        warnings.push(`Manual (${car.customerManualLabels.join("; ")}) requires the customer: identify Seg6 manually from the driver assigned to the car in the period when it was damaged.`);
+      }
+    }
     // APALLOC (not for equipment maintenance / damage rules) and forbidden customers
     // Customer / location from the warehouse — not for Maintenance & Repair / Full Service (Seg6 99999999 by rule).
     const isEquipmentMaint = equipment && !equipment.conflict && equipment.type !== "damage";
-    const apalloc = (isEquipmentMaint || rental) ? null : resolveApalloc(group.rows, po, ctx.realEstate, ctx.company);
+    const apalloc = (isEquipmentMaint || rental || car) ? null : resolveApalloc(group.rows, po, ctx.realEstate, ctx.company);
     if (apalloc) {
       ruleNames.push(apalloc.mode === "kept" ? "APALLOC (kept)" : apalloc.mode === "customer" ? "Warehouse customer rule" : "APALLOC rule");
       if (apalloc.note) notes.push(apalloc.note);
@@ -1429,7 +1645,7 @@
       ruleNames.push(`Forbidden customer rule (${forbiddenCustomer.seg6})`);
       warnings.push(forbiddenCustomer.message);
     }
-    const cctx = { company: ctx.company, poSegments: po, seg6, manualMatches, equipment, apalloc, forbiddenCustomer, rental };
+    const cctx = { company: ctx.company, poSegments: po, seg6, manualMatches, equipment, apalloc, forbiddenCustomer, rental, car };
 
     const valid = [], rejected = [];
     ranked.forEach(c => {
@@ -1461,6 +1677,11 @@
     if (top && rental && rental.entries.some(e => e.unconfirmed ||
         [cfg.rentalRule.missingCustomer, cfg.rentalRule.missingFleet].includes(e.seg6) ||
         [cfg.rentalRule.missingCustomer, cfg.rentalRule.missingFleet].includes(e.seg9))) level = cfg.insufficientLabel;
+    // RC/NRC rule: the PO block is the only allowed candidate → rule-based, not "insufficient".
+    if (top && passOnRule && top.fromPO && !top.support && level === cfg.insufficientLabel) {
+      level = cfg.ruleBasedLabel;
+      top.ruleSource = passOnRule.rc ? "Pass On Customer rule (RC)" : "No Pass On Customer rule (NRC)";
+    }
     if (top && forbiddenCustomer) level = cfg.insufficientLabel;
     if (top && apalloc && apalloc.mode === "unknown" &&
         [cfg.apallocRule.missingCustomer, cfg.apallocRule.missingSeg8].some(v => top.combination.includes(v))) {
@@ -1476,15 +1697,15 @@
       warnings.push(`PO Seg1 (${po[0]}) differs from the detected company (${ctx.company?.CompanyID}).`);
     }
     if (po) {
-      ["seg7", "seg8", "seg9"].forEach((k, i) => {
-        if (isForbiddenDefaultLike(k, po[6 + i])) warnings.push(`PO ${SEGMENT_NAMES[6 + i]} ${po[6 + i]} is a default-like value that is not allowed — replaced in the recommendation.`);
+      ["seg6", "seg7", "seg8", "seg9"].forEach((k, i) => {
+        if (isForbiddenDefaultLike(k, po[5 + i])) warnings.push(`PO ${SEGMENT_NAMES[5 + i]} ${po[5 + i]} is a default-like value that is not allowed — replaced in the recommendation.`);
       });
     }
     if (po && po[6] !== cfg.defaults.seg7 && !isForbiddenDefaultLike("seg7", po[6])) notes.push(`Seg7 ${po[6]} is not ${cfg.defaults.seg7} — this case is not covered by the engine; PO value kept.`);
     if (po && po[9] !== cfg.defaults.seg10) notes.push(`Seg10 ${po[9]} is not ${cfg.defaults.seg10} — this case is not covered by the engine; PO value kept.`);
 
     if (top) {
-      if ((!equipment || equipment.conflict) && !rental) {
+      if ((!equipment || equipment.conflict) && !rental && !car) {
         const fleetContext = top.maintenance || isDamageRepair(manualMatches) ||
           supplierTypeList(ctx.supplier).some(t => cfg.fleetSupplierTypes.includes(t));
         const seg9 = top.combination[8];
@@ -1539,6 +1760,8 @@
       apalloc: apalloc ? { mode: apalloc.mode, wh: apalloc.wh, customers: apalloc.customers, seg6: apalloc.seg6, seg8: apalloc.seg8, month: apalloc.month } : null,
       forbiddenCustomer: forbiddenCustomer ? forbiddenCustomer.seg6 : null,
       rental: rentalOut,
+      car: car ? { label: car.label, capital: car.capital, fleet: car.fleet, fleetSource: car.fleetSource,
+                   customerManual: car.customerManualLabels.length > 0 } : null,
       recommended: top ? {
         combination: top.combination,
         confidence: top.confidence,
@@ -2139,6 +2362,7 @@
       if (r) {
         const ev = [];
         if (g.rulesApplied && g.rulesApplied.length) ev.push(`Business rule(s) applied: ${esc(g.rulesApplied.join(", "))}`);
+        if (g.car) ev.push(`${esc(g.car.label)}: fleet number ${esc(g.car.fleet || "not found")}${g.car.fleetSource ? ` (${esc(g.car.fleetSource)})` : ""}${g.car.customerManual ? ", customer to be identified from the assigned driver" : ""}`);
         if (g.equipment) ev.push(`${esc(g.equipment.label)}: fleet number ${esc(g.equipment.fleet || "not found")}${g.equipment.type === "damage" ? `, customer ${esc(g.equipment.customer || "not found")}` : ""}`);
         ev.push(`${r.historySupport} of ${r.historyMatched} similar History row(s) support this Seg2–Seg5 block`);
         if (r.bestMatch) ev.push(`closest History description: “${esc(r.bestMatch.description)}” (similarity ${pct(r.bestMatch.similarity)})`);
@@ -2174,7 +2398,9 @@
       id: "consumablesRC",
       label: "Consumables Report (RC)",
       message: "Do not post any RC invoices for the reporting month! (Consumables Report is closed)",
-      seg4: ["609007", "601101", "607598", "605039"]
+      seg4: ["609007", "601101", "607598", "605039"],
+      // 601101 is RC only for DELONGHI / KITCHENA; for other customers it is NRC packing.
+      seg4OnlyForSeg6: { "601101": ["DELONGHI", "KITCHENA"] }
     },
     {
       id: "gildanRC",
@@ -2235,6 +2461,7 @@
     if (!Array.isArray(seg) || seg.length < 6) return false;
     const s4 = str(seg[3]), s6 = upper(seg[5]);
     if (lock.seg4 && !lock.seg4.includes(s4)) return false;
+    if (lock.seg4OnlyForSeg6 && lock.seg4OnlyForSeg6[s4] && !lock.seg4OnlyForSeg6[s4].includes(s6)) return false;
     if (lock.seg6 && !lock.seg6.includes(s6)) return false;
     if (lock.seg6Prefix && !s6.startsWith(lock.seg6Prefix)) return false;
     return true;
@@ -2353,7 +2580,7 @@
     getClosingLocks, setClosingLock, setCentralClosingLocks, checkClosingLocks,
     repairMojibake, getPassOnCustomerRule, applyPackingCustomerRule, detectEquipmentCategory,
     isForbiddenDefaultLike, parseWarehouseRefs,
-    buildPoolEquipmentIndex, detectRentalContext, detectRentalPeriod, extractFleetsFromText, findFleetsOnInvoice, buildRealEstateIndex, matchWarehouse, resolveApalloc, forbiddenCustomerRule,
+    buildPoolEquipmentIndex, detectCarContext, extractCarFleets, detectRentalContext, detectRentalPeriod, extractFleetsFromText, findFleetsOnInvoice, buildRealEstateIndex, matchWarehouse, resolveApalloc, forbiddenCustomerRule,
     // NPO helpers
     detectTransportClients, recommendTransportNPO, recommendTravelNPO,
     parseTravelLines, findPresEmployee, presClientShares, parseVatSummary, approverSeg6

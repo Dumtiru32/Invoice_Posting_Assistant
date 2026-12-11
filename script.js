@@ -1184,9 +1184,46 @@ async function convertAndProcessBase64(base64String) {
       return `✅ Reverse Charge not detected.`;
     }
     // ------------------------------------------------------------
+    // PO customer resolution (used to fill Seg6 when ManualClient is empty)
+    // A valid value is non-null, not the literal "null" and not blank — the
+    // same test the original PO "Customer" collection used.
+    // ------------------------------------------------------------
+    function isValidPoCustomerValue(value) {
+      if (value === null || value === undefined) return false;
+      const text = String(value).trim();
+      return text !== "" && text !== "null";
+    }
+
+    // Returns Segment 6 of every 10-segment distribution string in a
+    // DistributionDetails cell, e.g.
+    // 'CLA.141.6121130.607508.12001.EQUIPMEN.999.BE12000.AA99999999.99999' -> ["EQUIPMEN"]
+    // Position 6 = the client segment, as in the join order of makeSegments().
+    // Strings that do not have exactly 10 non-empty segments are ignored.
+    function extractSeg6FromDistributionDetails(distributionDetails) {
+      if (!isValidPoCustomerValue(distributionDetails)) return [];
+      const SEGMENT_STRING = /(?:^|[\s'";,|])([^\s.'";,|]+(?:\.[^\s.'";,|]+){9})(?=$|[\s'";,|])/g;
+      const values = [];
+      let m;
+      while ((m = SEGMENT_STRING.exec(String(distributionDetails))) !== null) {
+        const seg6 = m[1].split(".")[5];
+        if (isValidPoCustomerValue(seg6)) values.push(seg6.trim());
+      }
+      return values;
+    }
+
+    // Customer(s) for ONE PO row. Priority:
+    // 1) PO "Customer" (existing behaviour, unchanged)
+    // 2) Seg6 from the same row's DistributionDetails, only if Customer is empty
+    function resolvePoRowCustomers(poRow) {
+      if (!poRow) return [];
+      const poCustomerValue = poRow["Customer"] ?? null;
+      if (isValidPoCustomerValue(poCustomerValue)) return [String(poCustomerValue).trim()];
+      return extractSeg6FromDistributionDetails(poRow["DistributionDetails"]);
+    }
+    // ------------------------------------------------------------
     // makeSegments() with refined exception logic
     // ------------------------------------------------------------
-    function makeSegments(company, manualArray, exceptionArray, approver, supplierVAT, debug = false, supplier = null) {
+    function makeSegments(company, manualArray, exceptionArray, approver, supplierVAT, debug = false, supplier = null, npoDetectedClients = null) {
     let debugInfo = debug ? "" : "";
     const outputSegments = [];
 
@@ -1263,11 +1300,18 @@ async function convertAndProcessBase64(base64String) {
                 ? manual.ManualClient.trim()
                 : null;
 
+        // Transport_NPO: clients detected in STEP 3 (Approver.json "Client").
+        // approver itself stays null (no auto-assign); only Seg6 is filled.
+        const npoClientList = Array.isArray(npoDetectedClients)
+            ? npoDetectedClients.filter(v => typeof v === "string" && v.trim() !== "").map(v => v.trim())
+            : [];
+
         // FINAL PRIORITY LOGIC
         const clientValue =
             (approver?.Client && approver.Client.trim() !== "") ? approver.Client.trim() :
             manualClientValue ? manualClientValue :
-            (uniquePOCustomers.length > 0 ? uniquePOCustomers.join("; ") : "No Approver Assigned");
+            (uniquePOCustomers.length > 0 ? uniquePOCustomers.join("; ") :
+            (npoClientList.length > 0 ? npoClientList.join("; ") : "No Approver Assigned"));
 
         
 
@@ -3174,12 +3218,10 @@ if (supplierTypeRaw.endsWith("NPO")) {
                             // ───────────────────────────────────────────────
                             
                             // --- NEW: COLLECT PO CUSTOMERS FOR CLIENT FALLBACK LOGIC ---
+                            // Per PO row: PO "Customer" first (existing rule), then
+                            // Segment 6 of this row's DistributionDetails when Customer is empty.
                             if (!window.__poCustomers) window.__poCustomers = [];
-
-                            const poCustomerValue = match["Customer"] ?? match.Customer ?? null;
-                            if (poCustomerValue && poCustomerValue !== "null" && poCustomerValue.trim() !== "") {
-                                window.__poCustomers.push(poCustomerValue.trim());
-                            }
+                            window.__poCustomers.push(...resolvePoRowCustomers(match));
 
                             
                             
@@ -3294,7 +3336,15 @@ if (supplierTypeRaw.endsWith("NPO")) {
         // STEP 4 — Build Segment
         const manualArray = company ? getManual(company.CompanyID, supplier?.SupplierType) : null;
         const exceptionArray = company && !approver ? getException(company.CompanyID, supplier.SupplierType, supplierVAT) : null;
-        const seg = makeSegments(company, manualArray, exceptionArray, approver, supplierVAT, true,supplier);
+        // Transport_NPO: pass the clients detected in STEP 3 (names first, then
+        // client numbers, de-duplicated like the STEP 3 merge) for Seg6.
+        const isTransportNPO = getSupplierTypes(supplier).includes("transport_npo");
+        const npoDetectedClients = isTransportNPO
+            ? [...detectedClientNames, ...detectedClientNumbers]
+                .map(c => c?.client)
+                .filter((c, i, arr) => c && arr.findIndex(o => normalizeText(o) === normalizeText(c)) === i)
+            : null;
+        const seg = makeSegments(company, manualArray, exceptionArray, approver, supplierVAT, true, supplier, npoDetectedClients);
         
         // 🧩 SupplierType info MUST appear right before Posting Segment(s)
         if (supplier?.SupplierType) {
